@@ -1,8 +1,21 @@
-<img src="assets/icon.svg" width="64" height="64" alt="Wake Dive icon">
+<p align="center">
+  <img src="assets/icon.png" width="96" height="96" alt="Wake Dive icon">
+</p>
 
-# Wake Dive
+<h1 align="center">Wake Dive</h1>
 
-A tiny (`4.8 MB`) native macOS menu bar app that listens locally for **"Hey Skydive"** and wakes Skydive straight into **voice mode**. No Python, no Electron, and no cloud calls. Everything stays on-device and is built to leave virtually no dent in your battery.
+<p align="center">
+  A tiny (<strong>4.8 MB</strong>) native macOS menu bar app that listens locally for <strong>"Hey Skydive"</strong> and wakes OpenAI Skydive straight into <strong>voice mode</strong>.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0D5BFF?style=flat-square" alt="macOS 14+ Apple Silicon">
+  <img src="https://img.shields.io/badge/model-60.9%20KB%20INT8-1AB2FF?style=flat-square" alt="60.9 KB INT8 model">
+  <img src="https://img.shields.io/badge/engine%20CPU-0.054%25%20of%201%20core-0A8F5B?style=flat-square" alt="0.054% CPU">
+  <img src="https://img.shields.io/badge/license-Apache--2.0-555555?style=flat-square" alt="Apache-2.0">
+</p>
+
+No Python, no Electron, and no cloud calls. Everything stays on-device and is built to leave virtually no dent in your battery.
 
 ## Built for efficiency
 
@@ -54,3 +67,5 @@ Built as part of **[The Forge](https://thursdai.news/forge)**.
 ## License
 
 The app and training scripts are licensed under [Apache-2.0](LICENSE) (bundling Apache-2.0 / BSD-3-Clause TFLite Micro components). The pretrained `Models/hey_skydive.tflite` weights are for non-commercial personal use only; see [Models/MODEL_CARD.md](Models/MODEL_CARD.md) for details.
+
+*Wake Dive is an independent project and is not affiliated with or endorsed by OpenAI.*

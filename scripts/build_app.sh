@@ -36,16 +36,22 @@ else
   echo "WARNING: Models/hey_skydive.{json,tflite} not found; app will require selecting a custom model."
 fi
 
-# Generate AppIcon.icns from assets/icon.svg if qlmanage/sips/iconutil are available
-if [ -f "$ROOT/assets/icon.svg" ] && command -v iconutil >/dev/null 2>&1; then
+# Generate AppIcon.icns from assets/icon.png (preferred) or assets/icon.svg if iconutil is available
+if command -v iconutil >/dev/null 2>&1; then
   TMP_ICON="$(mktemp -d)"
   trap 'rm -rf "$TMP_ICON"' EXIT
-  if qlmanage -t -s 1024 -o "$TMP_ICON" "$ROOT/assets/icon.svg" >/dev/null 2>&1 && [ -f "$TMP_ICON/icon.svg.png" ]; then
+  SRC_PNG=""
+  if [ -f "$ROOT/assets/icon.png" ]; then
+    SRC_PNG="$ROOT/assets/icon.png"
+  elif [ -f "$ROOT/assets/icon.svg" ] && qlmanage -t -s 1024 -o "$TMP_ICON" "$ROOT/assets/icon.svg" >/dev/null 2>&1 && [ -f "$TMP_ICON/icon.svg.png" ]; then
+    SRC_PNG="$TMP_ICON/icon.svg.png"
+  fi
+  if [ -n "$SRC_PNG" ]; then
     ICONSET="$TMP_ICON/AppIcon.iconset"
     mkdir -p "$ICONSET"
     for sz in 16 32 128 256 512; do
-      sips -z $sz $sz "$TMP_ICON/icon.svg.png" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null 2>&1
-      sips -z $((sz*2)) $((sz*2)) "$TMP_ICON/icon.svg.png" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null 2>&1
+      sips -z $sz $sz "$SRC_PNG" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null 2>&1
+      sips -z $((sz*2)) $((sz*2)) "$SRC_PNG" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null 2>&1
     done
     iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns" >/dev/null 2>&1 || true
   fi
@@ -88,9 +94,14 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Sign dylib first, then app bundle
-codesign --force --sign "$CODESIGN_ID" "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib"
-codesign --force --sign "$CODESIGN_ID" "$APP_DIR"
+# Sign dylib first, then app bundle (enable Hardened Runtime + secure timestamp for Developer ID / non-adhoc)
+if [ "$CODESIGN_ID" = "-" ]; then
+  codesign --force --sign - "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib"
+  codesign --force --entitlements "$ROOT/scripts/WakeDive.entitlements" --sign - "$APP_DIR"
+else
+  codesign --force --options runtime --timestamp --sign "$CODESIGN_ID" "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib"
+  codesign --force --options runtime --timestamp --entitlements "$ROOT/scripts/WakeDive.entitlements" --sign "$CODESIGN_ID" "$APP_DIR"
+fi
 
 echo "Built $APP_DIR ($(du -sh "$APP_DIR" | awk '{print $1}'))"
 
