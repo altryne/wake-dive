@@ -1,0 +1,368 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import WakeDiveCore
+
+struct SettingsView: View {
+    @ObservedObject var controller: WakeDiveController
+    @ObservedObject var settings: SettingsStore
+    @State private var showAdvanced = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            permissionBanners
+            meterRow
+            Divider()
+            quickActions
+            Divider()
+            sensitivityControl
+            microphoneControl
+            triggerControl
+            DisclosureGroup("Power & Advanced", isExpanded: $showAdvanced) {
+                advancedSection
+                    .padding(.top, 6)
+            }
+            .font(.subheadline.weight(.medium))
+            Divider()
+            footer
+        }
+        .padding(14)
+        .frame(width: 340)
+        .onAppear {
+            controller.isMeterVisible = true
+            controller.refreshPermissions()
+            controller.refreshDevices()
+        }
+        .onDisappear {
+            controller.isMeterVisible = false
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            Image(systemName: controller.state.symbolName)
+                .font(.title2)
+                .foregroundStyle(statusColor)
+                .frame(width: 24)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Wake Dive")
+                    .font(.headline)
+                Text(statusSubtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Toggle("", isOn: $settings.config.enabled)
+                .toggleStyle(.switch)
+                .labelsHidden()
+        }
+    }
+
+    private var statusColor: Color {
+        switch controller.state {
+        case .listening: return .green
+        case .triggering: return .purple
+        case .pausedForSkydive: return .blue
+        case .needsMicrophonePermission, .error: return .orange
+        default: return .secondary
+        }
+    }
+
+    private var statusSubtitle: String {
+        switch controller.state {
+        case .listening(let dev, let buf):
+            return "Listening · \(dev) (\(buf))"
+        case .error(let msg):
+            return msg
+        default:
+            return controller.state.label
+        }
+    }
+
+    @ViewBuilder
+    private var permissionBanners: some View {
+        if !controller.hasMicPermission {
+            HStack {
+                Image(systemName: "mic.slash.fill").foregroundStyle(.orange)
+                Text("Microphone access required.")
+                    .font(.caption)
+                Spacer()
+                Button("Grant") { controller.requestMicrophonePermission() }
+                    .controlSize(.small)
+            }
+            .padding(8)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+        }
+        if settings.config.triggerMode == .skydiveShortcut && !controller.hasAccessibilityPermission {
+            HStack {
+                Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                Text("Accessibility needed to send \(settings.config.openSkydiveShortcut.displayString).")
+                    .font(.caption)
+                Spacer()
+                Button("Enable") { controller.requestAccessibilityPermission() }
+                    .controlSize(.small)
+            }
+            .padding(8)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+        }
+    }
+
+    private var meterRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Level")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(controller.liveGateOpen ? String(format: "Score %.2f", controller.liveProbability) : "Idle (gated)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            GeometryReader { geo in
+                let norm = max(0, min(1, Double((controller.liveRmsDb + 70) / 60)))
+                let prob = max(0, min(1, Double(controller.liveProbability)))
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.08))
+                    Capsule()
+                        .fill(controller.liveGateOpen ? Color.accentColor.opacity(0.45) : Color.secondary.opacity(0.25))
+                        .frame(width: geo.size.width * norm)
+                    Capsule()
+                        .fill(Color.purple)
+                        .frame(width: geo.size.width * prob, height: 3)
+                }
+            }
+            .frame(height: 6)
+        }
+    }
+
+    private var quickActions: some View {
+        HStack {
+            Button {
+                controller.triggerManually()
+            } label: {
+                Label("Wake Skydive (Voice)", systemImage: "waveform")
+            }
+            .controlSize(.small)
+            Spacer()
+            if !controller.lastOutcome.isEmpty {
+                Text(controller.lastOutcome)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+    }
+
+    private var effectiveCutoff: Float {
+        settings.config.cutoffOverride ?? controller.modelDefaultCutoff
+    }
+
+    private var sensitivityControl: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text("Detection threshold")
+                    .font(.subheadline)
+                Spacer()
+                Text(String(format: "%.2f", effectiveCutoff))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                if settings.config.cutoffOverride != nil {
+                    Button("Reset") { settings.config.cutoffOverride = nil }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                }
+            }
+            Slider(
+                value: Binding(
+                    get: { Double(effectiveCutoff) },
+                    set: { settings.config.cutoffOverride = Float(($0 * 100).rounded() / 100) }
+                ),
+                in: 0.30...0.99
+            )
+            .controlSize(.small)
+            HStack {
+                Text("More sensitive").font(.caption2).foregroundStyle(.tertiary)
+                Spacer()
+                Text("Fewer false wakes").font(.caption2).foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private var microphoneControl: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Microphone")
+                .font(.subheadline)
+            Picker("", selection: $settings.config.inputPolicy) {
+                ForEach(InputDevicePolicy.allCases) { policy in
+                    Text(policy.label).tag(policy)
+                }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+
+            if settings.config.inputPolicy == .specific {
+                Picker("", selection: Binding(
+                    get: { settings.config.specificInputUID ?? controller.availableDevices.first?.uid ?? "" },
+                    set: { settings.config.specificInputUID = $0 }
+                )) {
+                    ForEach(controller.availableDevices) { dev in
+                        Text("\(dev.name) (\(dev.badge))").tag(dev.uid)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private var triggerControl: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Wake action")
+                .font(.subheadline)
+            Picker("", selection: $settings.config.triggerMode) {
+                ForEach(TriggerActionMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+
+            switch settings.config.triggerMode {
+            case .skydiveShortcut:
+                HStack {
+                    Text("Open Skydive")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    ShortcutRecorderButton(combo: $settings.config.openSkydiveShortcut)
+                }
+                Toggle("Ensure voice mode (send \(settings.config.voiceToggleShortcut.displayString) if needed)", isOn: $settings.config.ensureVoiceMode)
+                    .font(.caption)
+                    .controlSize(.small)
+                if settings.config.ensureVoiceMode {
+                    HStack {
+                        Text("Voice toggle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        ShortcutRecorderButton(combo: $settings.config.voiceToggleShortcut)
+                    }
+                }
+            case .appleShortcut:
+                TextField("Shortcut name", text: $settings.config.appleShortcutName)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+            case .shellCommand:
+                TextField("Command (zsh -lc)", text: $settings.config.shellCommand)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    private var advancedSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Pause while Skydive is listening", isOn: $settings.config.pauseDuringSkydive)
+            Toggle("Pause when another app uses mic", isOn: $settings.config.pauseDuringOtherMicApps)
+            Toggle("Adaptive silence gate (saves CPU)", isOn: $settings.config.energyGateEnabled)
+            Toggle("Play subtle chime on wake", isOn: $settings.config.playTriggerChime)
+            Toggle("Launch at login", isOn: Binding(
+                get: { settings.launchAtLogin },
+                set: { settings.launchAtLogin = $0 }
+            ))
+            HStack {
+                Text("Audio buffer")
+                Spacer()
+                Picker("", selection: $settings.config.bufferFrames) {
+                    Text("4096 frames (lowest power)").tag(UInt32(4096))
+                    Text("2048 frames").tag(UInt32(2048))
+                    Text("1024 frames (lowest latency)").tag(UInt32(1024))
+                }
+                .labelsHidden()
+                .frame(width: 190)
+            }
+            HStack {
+                Text("Custom model")
+                Spacer()
+                Button("Choose .json…") { pickModelJSON() }
+                if settings.config.customModelJSONPath != nil {
+                    Button("Default") { settings.config.customModelJSONPath = nil }
+                }
+            }
+        }
+        .font(.caption)
+        .controlSize(.small)
+    }
+
+    private var footer: some View {
+        HStack {
+            Text(controller.modelSummary)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("Quit") {
+                NSApplication.shared.terminate(nil)
+            }
+            .controlSize(.small)
+            .keyboardShortcut("q")
+        }
+    }
+
+    private func pickModelJSON() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.message = "Select a microWakeWord v2 manifest (.json) next to its .tflite file."
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.config.customModelJSONPath = url.path
+        }
+    }
+}
+
+struct ShortcutRecorderButton: View {
+    @Binding var combo: KeyCombo
+    @State private var recording = false
+    @State private var monitor: Any?
+
+    var body: some View {
+        Button(recording ? "Press keys…" : combo.displayString) {
+            if recording {
+                stopRecording()
+            } else {
+                startRecording()
+            }
+        }
+        .controlSize(.small)
+        .onDisappear { stopRecording() }
+    }
+
+    private func startRecording() {
+        recording = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == 53 { // Escape cancels
+                stopRecording()
+                return nil
+            }
+            var cgFlags: CGEventFlags = []
+            if event.modifierFlags.contains(.control) { cgFlags.insert(.maskControl) }
+            if event.modifierFlags.contains(.option) { cgFlags.insert(.maskAlternate) }
+            if event.modifierFlags.contains(.shift) { cgFlags.insert(.maskShift) }
+            if event.modifierFlags.contains(.command) { cgFlags.insert(.maskCommand) }
+            guard !cgFlags.isEmpty else { return nil }
+            combo = KeyCombo(keyCode: event.keyCode, modifierFlags: cgFlags)
+            stopRecording()
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+        recording = false
+    }
+}

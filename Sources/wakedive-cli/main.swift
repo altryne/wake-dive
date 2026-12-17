@@ -1,0 +1,240 @@
+import AVFoundation
+import Foundation
+import WakeDiveCore
+
+func loadWAVAsPCM16_16k(url: URL) throws -> [Int16] {
+    let file = try AVAudioFile(forReading: url)
+    let targetFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+    let srcFmt = file.processingFormat
+    let frameCount = AVAudioFrameCount(file.length)
+    guard let srcBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: frameCount) else {
+        throw NSError(domain: "wakedive-cli", code: 1, userInfo: [NSLocalizedDescriptionKey: "alloc failed"])
+    }
+    try file.read(into: srcBuf)
+
+    let outCap = AVAudioFrameCount(Double(frameCount) * (16000.0 / srcFmt.sampleRate)) + 1024
+    guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outCap),
+          let converter = AVAudioConverter(from: srcFmt, to: targetFmt) else {
+        throw NSError(domain: "wakedive-cli", code: 2, userInfo: [NSLocalizedDescriptionKey: "converter failed"])
+    }
+    var done = false
+    var err: NSError?
+    _ = converter.convert(to: outBuf, error: &err) { _, status in
+        if done {
+            status.pointee = .endOfStream
+            return nil
+        }
+        done = true
+        status.pointee = .haveData
+        return srcBuf
+    }
+    if let err { throw err }
+    let n = Int(outBuf.frameLength)
+    guard let ptr = outBuf.int16ChannelData?[0] else { return [] }
+    return Array(UnsafeBufferPointer(start: ptr, count: n))
+}
+
+func usage() {
+    let text = """
+    wakedive-cli — offline test & benchmark tool for WakeDiveCore
+
+    Usage:
+      wakedive-cli score --model <manifest.json> [--dylib <path>] [--cutoff <float>] [--pad-ms <int>] <wav1> [wav2 ...]
+      wakedive-cli bench --model <manifest.json> [--dylib <path>] [--seconds <int>] [--threads <int>]
+      wakedive-cli devices
+      wakedive-cli bench-mic --model <manifest.json> [--dylib <path>] [--seconds <int>] [--buffer <frames>] [--no-gate]
+      wakedive-cli trigger-status
+    """
+    FileHandle.standardError.write(Data(text.utf8))
+}
+
+let args = Array(CommandLine.arguments.dropFirst())
+guard let cmd = args.first else {
+    usage()
+    exit(2)
+}
+
+func flagValue(_ name: String) -> String? {
+    guard let idx = args.firstIndex(of: name), idx + 1 < args.count else { return nil }
+    return args[idx + 1]
+}
+
+func hasFlag(_ name: String) -> Bool {
+    args.contains(name)
+}
+
+func positionalArgs(skipFlags: Set<String>, boolFlags: Set<String>) -> [String] {
+    var out: [String] = []
+    var i = 1
+    while i < args.count {
+        let a = args[i]
+        if skipFlags.contains(a) {
+            i += 2
+            continue
+        }
+        if boolFlags.contains(a) {
+            i += 1
+            continue
+        }
+        out.append(a)
+        i += 1
+    }
+    return out
+}
+
+do {
+    let modelURL: URL? = flagValue("--model").map { URL(fileURLWithPath: $0) }
+        ?? MicroWakeWordEngine.resolveDefaultManifestURL()
+    let dylibURL: URL? = flagValue("--dylib").map { URL(fileURLWithPath: $0) }
+        ?? MicroWakeWordEngine.resolveDefaultDylibURL()
+
+    switch cmd {
+    case "devices":
+        for d in AudioCapture.listInputDevices() {
+            print(String(format: "[%@] %@ | %.0f Hz | default=%@ | uid=%@", d.badge, d.name, d.sampleRate, d.isDefault ? "yes" : "no", d.uid))
+        }
+
+    case "trigger-status":
+        print("Accessibility trusted:", SkydiveTrigger.isAccessibilityTrusted(prompt: false))
+        print("Skydive mic active:", CoreAudioMonitor.isSkydiveListening())
+        let active = CoreAudioMonitor.snapshotActiveInputProcesses(excludingPID: getpid())
+        print("Other active mic processes:", active.map(\.bundleID).sorted())
+
+    case "score":
+        guard let modelURL, let dylibURL else {
+            fputs("Error: pass --model and --dylib (or run scripts/fetch_deps.sh)\n", stderr)
+            exit(1)
+        }
+        let cutoff = flagValue("--cutoff").flatMap(Float.init)
+        let padMs = flagValue("--pad-ms").flatMap(Int.init) ?? 600
+        let useGate = hasFlag("--gate")
+        let files = positionalArgs(skipFlags: ["--model", "--dylib", "--cutoff", "--pad-ms"], boolFlags: ["--gate"])
+        guard !files.isEmpty else { usage(); exit(2) }
+
+        let engine = try MicroWakeWordEngine(manifestURL: modelURL, dylibURL: dylibURL, numThreads: 1)
+        let gate = EnergyGate()
+        let pad = [Int16](repeating: 0, count: padMs * 16)
+        let lead = [Int16](repeating: 0, count: 400 * 16)
+        let effCutoff = cutoff ?? engine.defaultCutoff
+        print("Model: \(engine.manifest.wakeWord) (\(engine.modelURL.lastPathComponent)) stride=\(engine.info.stride) win=\(engine.slidingWindowSize) cutoff=\(effCutoff)")
+
+        for path in files {
+            engine.reset()
+            gate.reset()
+            var pcm = try loadWAVAsPCM16_16k(url: URL(fileURLWithPath: path))
+            pcm = lead + pcm + pad
+            var maxMean: Float = 0
+            var maxRaw: Float = 0
+            var triggered = false
+            var chunkStart = 0
+            let chunkSize = 1365 // ~85.3ms, matching 4096 @ 48 kHz
+            pcm.withUnsafeBufferPointer { buf in
+                while chunkStart < buf.count {
+                    let len = min(chunkSize, buf.count - chunkStart)
+                    let slice = UnsafeBufferPointer(start: buf.baseAddress! + chunkStart, count: len)
+                    var runInf = true
+                    if useGate {
+                        let g = gate.evaluate(samples: slice, floorDb: -54, marginDb: 5.5, hangoverSeconds: 1.8)
+                        runInf = g.runInference
+                        if g.resetModel { engine.reset(keepFrontendWarm: true) }
+                    }
+                    let res = engine.process(samples: slice, cutoff: effCutoff, runInference: runInf)
+                    if res.maxMeanProbability > maxMean { maxMean = res.maxMeanProbability }
+                    if res.lastRawProbability > maxRaw { maxRaw = res.lastRawProbability }
+                    if res.triggered { triggered = true }
+                    chunkStart += len
+                }
+            }
+            print(String(format: "%@ | max_mean=%.4f | max_raw=%.4f | %@", triggered ? "HIT " : "MISS", maxMean, maxRaw, (path as NSString).lastPathComponent))
+        }
+
+    case "bench":
+        guard let modelURL, let dylibURL else {
+            fputs("Error: pass --model and --dylib\n", stderr)
+            exit(1)
+        }
+        let seconds = flagValue("--seconds").flatMap(Int.init) ?? 300
+        let threads = flagValue("--threads").flatMap(Int32.init) ?? 1
+        let engine = try MicroWakeWordEngine(manifestURL: modelURL, dylibURL: dylibURL, numThreads: threads)
+        // Generate 1 second of pseudo-random speech-level noise
+        var oneSec = [Int16](repeating: 0, count: 16000)
+        var state: UInt32 = 0x12345678
+        for i in 0..<16000 {
+            state = state &* 1664525 &+ 1013904223
+            oneSec[i] = Int16(truncatingIfNeeded: Int32(bitPattern: state) >> 18)
+        }
+        // Warmup
+        for _ in 0..<5 {
+            oneSec.withUnsafeBufferPointer { _ = engine.process(samples: $0) }
+        }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        var totalInf = 0
+        for _ in 0..<seconds {
+            oneSec.withUnsafeBufferPointer { buf in
+                let res = engine.process(samples: buf, runInference: true)
+                totalInf += res.inferencesRun
+            }
+        }
+        let dt = CFAbsoluteTimeGetCurrent() - t0
+        let rtf = dt / Double(seconds)
+        print(String(format: "Processed %ds audio (%d inferences) in %.4fs | RTF=%.6f (%.3f%% of 1 core) | threads=%d", seconds, totalInf, dt, rtf, rtf * 100.0, threads))
+
+    case "bench-mic":
+        guard let modelURL, let dylibURL else {
+            fputs("Error: pass --model and --dylib\n", stderr)
+            exit(1)
+        }
+        let seconds = flagValue("--seconds").flatMap(Double.init) ?? 15.0
+        let bufFrames = flagValue("--buffer").flatMap(UInt32.init) ?? 4096
+        let useGate = !hasFlag("--no-gate")
+        let engine = try MicroWakeWordEngine(manifestURL: modelURL, dylibURL: dylibURL, numThreads: 1)
+        let gate = EnergyGate()
+        let capture = AudioCapture()
+        var totalInferences = 0
+        var totalSamples = 0
+        var maxMean: Float = 0
+
+        capture.onPCM16Chunk = { samples in
+            totalSamples += samples.count
+            var runInf = true
+            if useGate {
+                let g = gate.evaluate(samples: samples, floorDb: -54, marginDb: 5.5, hangoverSeconds: 1.8)
+                runInf = g.runInference
+                if g.resetModel { engine.reset(keepFrontendWarm: true) }
+            }
+            let res = engine.process(samples: samples, runInference: runInf)
+            totalInferences += res.inferencesRun
+            if res.maxMeanProbability > maxMean { maxMean = res.maxMeanProbability }
+        }
+
+        let dev = try capture.start(policy: .builtInPreferred, specificUID: nil, preferredBufferFrames: bufFrames)
+        let pid = getpid()
+        print("PID=\(pid) | device=\(dev.name) | rate=\(dev.sampleRate) | requested_buf=\(bufFrames) | gate=\(useGate)")
+        fflush(stdout)
+
+        var ru0 = rusage()
+        getrusage(RUSAGE_SELF, &ru0)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        Thread.sleep(forTimeInterval: seconds)
+        let dt = CFAbsoluteTimeGetCurrent() - t0
+        var ru1 = rusage()
+        getrusage(RUSAGE_SELF, &ru1)
+        let stats = capture.currentStats()
+        capture.stop()
+
+        let userS = Double(ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec) + Double(ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec) / 1e6
+        let sysS = Double(ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec) + Double(ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec) / 1e6
+        let cpuPct = (userS + sysS) / dt * 100.0
+        let rssMB = Double(ru1.ru_maxrss) / (1024.0 * 1024.0)
+        let hz = Double(stats?.callbackCount ?? 0) / dt
+        print(String(format: "Elapsed=%.2fs | CPU=%.2f%% (user=%.3fs sys=%.3fs) | RSS=%.1f MB | IOProcs=%.1f Hz (actual_buf=%u last=%u dropped=%llu) | pcm16=%d | inferences=%d | max_prob=%.3f",
+                     dt, cpuPct, userS, sysS, rssMB, hz, stats?.actualBufferFrames ?? 0, stats?.lastFrameCount ?? 0, stats?.droppedSamples ?? 0, totalSamples, totalInferences, maxMean))
+
+    default:
+        usage()
+        exit(2)
+    }
+} catch {
+    fputs("Error: \(error.localizedDescription)\n", stderr)
+    exit(1)
+}

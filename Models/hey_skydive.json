@@ -1,0 +1,16 @@
+{
+  "type": "micro",
+  "wake_word": "Hey Skydive",
+  "author": "Alex Volkov (Wake Dive)",
+  "website": "https://github.com/altryne/wake-dive",
+  "model": "hey_skydive.tflite",
+  "trained_languages": ["en"],
+  "version": 2,
+  "micro": {
+    "probability_cutoff": 0.96,
+    "feature_step_size": 10,
+    "sliding_window_size": 5,
+    "tensor_arena_size": 32000,
+    "minimum_esphome_version": "2024.7.0"
+  }
+}

@@ -1,0 +1,20 @@
+.build/
+.swiftpm/
+DerivedData/
+build/
+*.xcodeproj
+.DS_Store
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+
+# Downloaded prebuilt binary (fetched reproducibly via scripts/fetch_deps.sh)
+Vendor/lib/libtensorflowlite_c.dylib
+
+# Temporary scratch / training logs & intermediate artifacts
+training/runs/
+training/samples/
+*.log

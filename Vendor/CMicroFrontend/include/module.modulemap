@@ -1,0 +1,4 @@
+module CMicroFrontend {
+    header "micro_frontend_wrapper.h"
+    export *
+}
