@@ -5,7 +5,7 @@
 <h1 align="center">Wake Dive</h1>
 
 <p align="center">
-  A tiny (<strong>4.8 MB</strong>) native macOS menu bar app that listens locally for <strong>"Hey Skydive"</strong> and wakes OpenAI Skydive straight into <strong>voice mode</strong>.
+  A tiny (<strong>5.7 MB</strong>) native macOS menu bar app that listens locally for <strong>"Hey Skydive"</strong> and wakes OpenAI Skydive straight into <strong>voice mode</strong>.
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@ No Python, no Electron, and no cloud calls. Everything stays on-device and is bu
 | Metric | Result (Apple M3 Max, macOS 26.7) |
 |---|---|
 | Wake-word model | **60.9 KB** INT8 (`26,049` params, fits in L1 cache) |
-| App bundle | **4.8 MB** native Swift + C++ |
+| App bundle | **5.7 MB** native Swift + C++ |
 | Wake-word engine alone | **0.054% of 1 core** (`300 s` of audio in `0.16 s`, 1,861× real-time) |
 | Live mic (`4096`-frame buffer, default) | **0.48% of 1 core**, `11.6 Hz` wakeups, `19.4 MB` RSS (`wakedive-cli`) |
 | Live mic (`512`-frame macOS default, reference model) | `0.92%` of 1 core, `93.7 Hz` wakeups |
