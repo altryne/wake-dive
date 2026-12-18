@@ -11,6 +11,10 @@ public struct AudioInputProcess: Hashable {
 /// while ignoring Wake Dive itself and Apple's AOP-backed `com.apple.CoreSpeech`.
 public final class CoreAudioMonitor {
     public static let skydiveBundleID = "com.openai.sky.dive"
+    public static let skydiveBundleIDs: Set<String> = [
+        "com.openai.sky.dive",
+        "com.openai.sky.dive.agent",
+    ]
     private static let ignoredBundleIDs: Set<String> = [
         "com.apple.CoreSpeech",
         "com.apple.corespeechd",
@@ -140,7 +144,7 @@ public final class CoreAudioMonitor {
 
     public static func isSkydiveListening() -> Bool {
         let active = snapshotActiveInputProcesses(excludingPID: -1)
-        return active.contains { $0.bundleID == skydiveBundleID }
+        return active.contains { skydiveBundleIDs.contains($0.bundleID) }
     }
 
     public static func snapshotActiveInputProcesses(excludingPID: pid_t) -> Set<AudioInputProcess> {

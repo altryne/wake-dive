@@ -159,12 +159,14 @@ public final class AudioCapture {
     private var rawDrainBuf = [Int16](repeating: 0, count: 16384)
     private var pcm16OutBuf = [Int16](repeating: 0, count: 8192)
 
-    // Stateful 15-tap anti-aliasing FIR filter for exact 48 kHz -> 16 kHz (3:1) decimation.
-    // Hamming-windowed sinc with fc = 0.148 * fs (~7.1 kHz at 48 kHz), normalized to sum = 1.0.
+    // Stateful 23-tap anti-aliasing FIR filter for exact 48 kHz -> 16 kHz (3:1) decimation.
+    // Hamming-windowed sinc with fc = 0.155 * fs (~7.44 kHz at 48 kHz): -0.5 dB @ 5 kHz,
+    // -1.7 dB @ 6 kHz, -4.3 dB @ 7 kHz, -55.6 dB @ 12 kHz (preserves crisp s/k sibilants).
     private static let fir48to16: [Float] = [
-        -0.002975, -0.011056, -0.008568, 0.022676, 0.088269,
-         0.168345,  0.230037,  0.253544, 0.230037, 0.168345,
-         0.088269,  0.022676, -0.008568, -0.011056, -0.002975,
+        -0.002227, -0.000972,  0.003323,  0.009499,  0.008091, -0.010739,
+        -0.038141, -0.039900,  0.019507,  0.137428,  0.258843,  0.310576,
+         0.258843,  0.137428,  0.019507, -0.039900, -0.038141, -0.010739,
+         0.008091,  0.009499,  0.003323, -0.000972, -0.002227,
     ]
     // Normalized exact weights computed once
     private static let fir48to16Norm: [Float] = {
@@ -441,7 +443,7 @@ public final class AudioCapture {
     }
 
     private func decimate48to16AndEmit(count: Int) {
-        let taps = Self.fir48to16Norm.count // 15
+        let taps = Self.fir48to16Norm.count // 23
         if decimCount + count > decimBuf.count {
             decimBuf.append(contentsOf: repeatElement(0, count: decimCount + count - decimBuf.count + 4096))
         }

@@ -16,12 +16,16 @@ if [ ! -s "$ROOT/Vendor/lib/libtensorflowlite_c.dylib" ]; then
 fi
 
 echo "Building release Swift binaries..."
-swift build -c release --product WakeDive --product wakedive-cli
+# Build each product separately — SwiftPM treats --product as single-valued!
+swift build -c release --product WakeDive
+swift build -c release --product wakedive-cli
 
-BIN="$ROOT/.build/release/WakeDive"
+BIN_DIR="$(swift build -c release --show-bin-path)"
+BIN="$BIN_DIR/WakeDive"
 if [ ! -x "$BIN" ]; then
-  BIN="$(swift build -c release --show-bin-path)/WakeDive"
+  BIN="$ROOT/.build/release/WakeDive"
 fi
+echo "Using WakeDive binary: $BIN ($(stat -f '%Sm' "$BIN"), $(wc -c < "$BIN" | tr -d ' ') bytes)"
 
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources/Models"
@@ -90,6 +94,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>Wake Dive listens locally for the "Hey Skydive" wake word to open Skydive in voice mode. Audio never leaves your Mac.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Wake Dive optionally double-checks detected wake words using Apple's on-device speech recognition to eliminate false triggers. Audio never leaves your Mac.</string>
 </dict>
 </plist>
 PLIST

@@ -40,7 +40,6 @@ using FnInterpreterCreate = void *(*)(const void *, const void *);
 using FnInterpreterDelete = void (*)(void *);
 using FnInterpreterAllocateTensors = int32_t (*)(void *);
 using FnInterpreterInvoke = int32_t (*)(void *);
-using FnInterpreterResetVariableTensors = int32_t (*)(void *);
 using FnInterpreterGetInputTensor = void *(*)(const void *, int32_t);
 using FnInterpreterGetOutputTensor = const void *(*)(const void *, int32_t);
 using FnTensorType = int32_t (*)(const void *);
@@ -61,7 +60,6 @@ struct TfLiteAPI {
     FnInterpreterDelete InterpreterDelete = nullptr;
     FnInterpreterAllocateTensors InterpreterAllocateTensors = nullptr;
     FnInterpreterInvoke InterpreterInvoke = nullptr;
-    FnInterpreterResetVariableTensors InterpreterResetVariableTensors = nullptr;
     FnInterpreterGetInputTensor InterpreterGetInputTensor = nullptr;
     FnInterpreterGetOutputTensor InterpreterGetOutputTensor = nullptr;
     FnTensorType TensorType = nullptr;
@@ -111,10 +109,6 @@ bool load_api(TfLiteAPI &api, const char *dylib_path, char *err, size_t err_len)
     LOAD_SYM(TensorCopyFromBuffer, "TfLiteTensorCopyFromBuffer");
     LOAD_SYM(TensorCopyToBuffer, "TfLiteTensorCopyToBuffer");
 #undef LOAD_SYM
-
-    // Optional (available in TFLite 2.x)
-    api.InterpreterResetVariableTensors = reinterpret_cast<FnInterpreterResetVariableTensors>(
-        dlsym(api.handle, "TfLiteInterpreterResetVariableTensors"));
     return true;
 }
 

@@ -5,10 +5,10 @@
 - **Architecture:** `MixedNet` (`first_conv_filters=32`, `first_conv_kernel_size=5`, `pointwise_filters=[64,64,64,64]`, `mixconv_kernel_sizes=[[5],[7,11],[9,15],[23]]`, `stride=3`, 26,049 parameters)
 - **Quantization:** Full INT8 weights & input (`INT8`), `UINT8` output, quantized internal streaming variable tensors
 - **File size:** `62,400` bytes (`60.9 KB`)
-- **SHA-256:** `d7f5a6e1be0585b084bad9682fdf548a613331d15397d82f41acfdc1bbb64260`
+- **SHA-256:** `8785c43b84504db8444e8c79ad035d94fd16240daae692d21307ffeaaa463276`
 - **Audio frontend:** TensorFlow Lite Micro audio frontend — 16 kHz mono, 30 ms window, 10 ms step, 40 mel filterbank channels (125–7500 Hz), PCAN gain control + noise reduction + log scale
 - **Default runtime settings (`hey_skydive.json`):** `probability_cutoff = 0.96`, `sliding_window_size = 5`, `feature_step_size = 10`
-- **Trained:** 2026-12-17 via `training/remote_train.sh` on a CoreWeave RTX PRO 6000 Blackwell sandbox (`heyskydive-v5`, 25,000 steps: LR `[1e-3, 5e-4, 2e-4]`, negative class weight `[20, 25, 30]`, SpecAugment enabled; best checkpoint selected by `average_viable_recall` at step 22,000: `98.51%`)
+- **Trained:** 2026-12-18 (UTC) via `training/remote_train.sh` on a CoreWeave RTX PRO 6000 Blackwell sandbox (`heyskydive-v6`, ~58 minutes end-to-end; 40,000 steps `[15000, 15000, 10000]`, LR `[1e-3, 5e-4, 1.5e-4]`, negative class weight `[30, 50, 80]`, SpecAugment enabled; best checkpoint selected by `average_viable_recall` at step 32,000: `98.33%`, accuracy `99.15%`, recall `99.06%`, precision `99.57%`, AUC `0.99934`, loss `0.00841`)
 
 ## Training Data
 
@@ -16,45 +16,57 @@
   - 20,000 via `piper-sample-generator` `en_US-libritts_r-medium.pt` (900 speakers, SLERP blending, varied speaking speeds `0.75–1.30`, `"hey skydive."` / `"hey sky dive."` / `"hey, skydive."`)
   - 4,000 via `en_GB-vctk-medium.onnx` (109 multi-accent UK/international speakers)
   - 2,000 via `en_US-arctic-medium.onnx` (18 multi-accent speakers)
-- **Adversarial / hard negatives (12,000 synthetic clips across 40 confusable phrases):**
-  - Includes `"skydive"`, `"sky dive"`, `"skydiver"`, `"skydiving"`, `"hey sky"`, `"hey skype"`, `"hey siri"`, `"hey dive"`, `"high dive"`, `"high five"`, `"sky drive"`, `"hey skydiver"`, `"hey guy"`, `"hey guys"`, `"hey side"`, `"hey guide"`, `"hey five"`, `"hey live"`, `"hey vibe"`, `"hey slide"`, `"hey style"`, `"hey spider"`, `"hey driver"`, `"hey codex"`, `"hey claude"`, `"hey chat"`, `"deep dive"`, `"free dive"`, `"night dive"`, `"stay alive"`, `"say hi"`, etc.
-- **Augmentations:** MIT Environmental Impulse Responses (270 RIRs), ESC-50 (2,000 clips), FMA xsmall (210 clips), SNR `-3` to `+15 dB` (positives) / `-5` to `+15 dB` (negatives), 7-band EQ, tanh distortion, pitch shift (±3 semitones), band-stop filter, colored noise, gain (`-45` to `0 dB`).
-- **Precomputed ambient negatives (`kahrendt/microwakeword`):** `speech`, `dinner_party`, `no_speech` (plus `dinner_party_eval` / DiPCo strictly for validation/testing).
+- **Adversarial / hard negatives (16,000 synthetic clips across 187 confusable phrases, 80/10/10 split):**
+  - 14,000 LibriTTS-R + 1,000 VCTK + 1,000 ARCTIC (balancing multi-accent ONNX voices across both positives and negatives so accent is not a positive shortcut).
+  - Covers direct sub-phrases (`"skydive"`, `"skydiver"`, `"skydiving"`, `"hey sky"`, `"hey skype"`, `"hey siri"`, `"hey dive"`), phonetic rhymes (`"high dive"`, `"hey side quest"`, `"hey style guide"`, `"hey spider man"`, `"hey slide over"`, `"hey driver"`, `"stay alive"`), assistant triggers (`"hey codex"`, `"hey claude"`, `"hey gemini"`), and conversational false positives mined from earlier speech evaluation (`"this kind of"`, `"instead of asking"`, `"based on it"`, `"a common problem"`, etc.).
+- **General everyday negatives (26,000 synthetic clips, training split):**
+  - 24,000 LibriTTS-R + 1,000 VCTK + 1,000 ARCTIC generated from 12,000 unique 2–6 word conversational English phrases sampled from `go_emotions` and `wikitext`.
+- **Augmentations:** MIT Environmental Impulse Responses (270 RIRs, `p=0.50`), ESC-50 (2,000 clips), FMA xsmall (210 clips), MUSAN music (660) and noise (930), SNR `-3` to `+25 dB` (positives, `p=0.80`) / `-5` to `+25 dB` (negatives, `p=0.85`), 7-band parametric EQ, tanh distortion, pitch shift, band-stop filter, colored noise, and gain.
+- **Precomputed & sliced ambient negatives:** `kahrendt/microwakeword` (`speech`, `dinner_party`, `no_speech`, plus `dinner_party_eval` / DiPCo strictly for validation/testing), plus **MUSAN** (426 speech, 660 music, 930 noise downloaded; 1,500 randomly sampled WAVs sliced into 6 s windows stepped every 5 s with 10 ms features for training).
 
 ## Evaluation
 
 ### 1. Streaming Quantized TFLite ROC (`testing` + `testing_ambient` DiPCo)
 
-`sliding_window_length = 5`, `ignore_slices_after_accept = 25`, partial AUC (≤ 2 FA/hr) = `0.05310`:
+`sliding_window_length = 5`, `ignore_slices_after_accept = 25`, partial AUC (≤ 2 FA/hr) = **`0.05082`** (improved from `0.05310` in v5):
 
 | Cutoff | False Rejection Rate (FRR) | Recall | Ambient False Accepts / hr (FAPH) |
 |---:|---:|---:|---:|
-| **0.96** *(default)* | **0.0465** | **95.35%** | **0.000** |
-| 0.95 | 0.0427 | 95.73% | 0.187 |
-| 0.92 | 0.0346 | 96.54% | 0.375 |
-| 0.91 | 0.0331 | 96.69% | 0.562 |
-| 0.88 | 0.0285 | 97.15% | 0.750 |
-| 0.86 | 0.0265 | 97.35% | 0.937 |
-| 0.83 | 0.0235 | 97.65% | 1.125 |
-| 0.77 | 0.0196 | 98.04% | 1.312 |
-| 0.74 | 0.0173 | 98.27% | 1.500 |
-| 0.71 | 0.0154 | 98.46% | 1.875 |
+| 0.98 | 0.0488 | 95.12% | 0.000 |
+| 0.93 | 0.0354 | 96.46% | 0.375 |
+| 0.89 | 0.0285 | 97.15% | 0.562 |
+| 0.87 | 0.0262 | 97.38% | 0.750 |
+| 0.84 | 0.0227 | 97.73% | 0.937 |
+| 0.83 | 0.0219 | 97.81% | 1.125 |
+| 0.78 | 0.0177 | 98.23% | 1.500 |
+| 0.75 | 0.0165 | 98.35% | 1.687 |
+| 0.64 | 0.0138 | 98.62% | 1.875 |
+| 0.64 | 0.0131 | 98.69% | 2.000 |
 
-### 2. Unseen Out-of-Distribution Test (macOS `say`, never seen in training)
+*(The default `0.96` cutoff sits between `0.93` and `0.98`.)*
 
-40 positive clips (`"Hey Skydive"` across 20 US/UK/AU/IE/IN voices × normal & fast speed) + 30 adversarial/casual negative sentences scored via `wakedive-cli` (verified bit-exact to upstream `pymicro-wakeword` to 4 decimal places):
+### 2. Held-Out Real Conversational Speech (Stage 1 Alone)
 
-- At default **`cutoff = 0.96`**: **39/40 recall (97.5%)**, **0/30 hard-negative false positives (0.0%)**
-- Highest-scoring hard negative: `"Hey spider man"` (`0.9500`, rejected at `0.96`).
-- `"Skydive is awesome"` (`0.0102`), `"Hey Siri open calendar"` (`0.0070`), `"Hey Claude check this"` (`0.0047`), `"Hey Codex run tests"` (`0.1063`), `"Hey guys welcome to ThursdAI"` (`0.0758`), `"Let us open skydive later"` (`0.3133`), `"Hey Skype call mom"` (`0.5492`).
-- Single OOD miss: robotic Eloquence `Rocko (English (UK))` at normal speed (`0.4594`; same voice at fast speed hit `0.9852`).
+2 hours of held-out multi-speaker English podcast audio evaluated across all three `stride=3` frame alignments (**6 phase-hours** total, `sliding_window_size = 5`, without the optional Stage-2 on-device speech verifier):
+
+- At default **`cutoff = 0.96`**: **0 / 6 phase-hours (`0.00` FA/hr)** — down from **22 / 6 (`3.67` FA/hr)** in v5.
+- Remains **0 / 6 (`0.00` FA/hr)** across every tested cutoff from `0.94` to `0.98` (`1 / 6` = `0.17` FA/hr at `0.90`).
+- Highest sliding-window mean across all 12 runs: **`0.9297`** (down from `0.9961` in v5).
+
+### 3. Unseen Out-of-Distribution Test (macOS `say`, never seen in training)
+
+40 positive clips (`"Hey Skydive"` across 20 US/UK/AU/IE/IN voices × normal & fast speed) + 30 adversarial/casual negative sentences (`sliding_window_size = 5`, verified bit-exact between `wakedive-cli` and upstream `pymicro-wakeword` to 4 decimal places):
+
+- At default **`cutoff = 0.96`** (and across `0.90–0.98`): **37/40 recall (92.5%)**, **0/30 hard-negative false positives (0.0%)**.
+- All 37 detected positives score `≥ 0.9828`; the 3 misses are legacy robotic formant/Eloquence voices (`Rocko (English (UK))` normal `0.0180` / fast `0.3937`, `Ralph` normal `0.7766`).
+- Highest-scoring hard negatives: `"Hey Skype call mom"` (`0.8195`), `"Hey sky what is up"` (`0.7086`), `"Hey side quest"` (`0.5531`), `"Hey style guide"` (`0.2953`), `"I went skydiving yesterday"` (`0.2305`), `"Skydive is awesome"` (`0.0375`), `"Hey spider man"` (`0.0320`, down from `0.9500` in v5).
 
 ## Performance & Parity
 
-- **Apple M3 Max (1 thread, `libtensorflowlite_c`):** 300 s of audio (10,000 inferences) in `0.1612 s` (`RTF = 0.000537`, **0.054% of 1 core**, 1,861× real-time).
-- **Live mic (`4096`-frame AUHAL, 48 kHz → 16 kHz FIR, continuous ungated):** `0.48%` CPU (of 1 core), `19.4 MB` RSS, `11.6 Hz` IOProc wakeups, `0` dropped samples.
+- **Apple M3 Max (1 thread, `libtensorflowlite_c`):** 300 s of audio (10,000 inferences) in `0.1551 s` (`RTF = 0.000517`, **0.052% of 1 core**, 1,934× real-time).
+- **Live mic (`4096`-frame AUHAL, 48 kHz → 16 kHz 23-tap FIR, continuous ungated, 6 s run):** `0.29%` CPU (of 1 core), `20.8 MB` RSS, `11.6 Hz` IOProc wakeups, `0` dropped samples.
 
 ## Limitations & License
 
-- Trained entirely on synthetic positives; if a specific speaker's voice triggers inconsistently in a noisy room, lower the **Detection threshold** slider slightly in Wake Dive's menu bar popover (e.g. `0.88–0.92`) or re-train with a few real voice recordings mixed in.
-- Because `kahrendt/microwakeword` negative spectrogram packs are licensed under **CC-BY-NC-4.0** (and augmentation mixes ESC-50 and FMA), these **trained weights (`hey_skydive.tflite`) are for non-commercial personal use only**. The Wake Dive application code and training scripts are Apache-2.0.
+- Trained entirely on synthetic positives; if a specific speaker's voice triggers inconsistently in a noisy room, lower the **Detection threshold** slider slightly in Wake Dive's menu bar popover (e.g. `0.88–0.94`) or re-train with a few real voice recordings mixed in.
+- Because `kahrendt/microwakeword` negative spectrogram packs are licensed under **CC-BY-NC-4.0** (and training mixes MUSAN, ESC-50, and FMA), these **trained weights (`hey_skydive.tflite`) are for non-commercial personal use only**. The Wake Dive application code and training scripts are Apache-2.0.

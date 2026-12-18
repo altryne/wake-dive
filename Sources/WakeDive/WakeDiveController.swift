@@ -51,6 +51,8 @@ public final class WakeDiveController: ObservableObject {
     @Published public private(set) var state: ListenerState = .stopped
     @Published public private(set) var hasMicPermission: Bool = false
     @Published public private(set) var hasAccessibilityPermission: Bool = false
+    @Published public private(set) var hasSpeechPermission: Bool = false
+    @Published public private(set) var supportsOnDeviceSpeech: Bool = false
     @Published public private(set) var availableDevices: [AudioInputDevice] = []
     @Published public private(set) var modelSummary: String = "No model loaded"
     @Published public private(set) var modelDefaultCutoff: Float = 0.85
@@ -75,13 +77,22 @@ public final class WakeDiveController: ObservableObject {
     private let capture = AudioCapture()
     private let monitor = CoreAudioMonitor()
     private let gate = EnergyGate()
+    private let speechVerifier = SpeechVerifier()
     private var engine: MicroWakeWordEngine?
     private var loadedModelPath: String?
+    private var targetWakePhrase: String = "Hey Skydive"
+
+    // Pre-allocated 2.5 s rolling 16 kHz mono PCM16 ring buffer (80 KB, accessed strictly on processingQueue).
+    private static let historyCapacity = 40_000
+    private var historyBuf = [Int16](repeating: 0, count: WakeDiveController.historyCapacity)
+    private var historyWriteIdx: Int = 0
+    private var historyCount: Int = 0
 
     private var skydiveActive = false
     private var otherActiveApps: Set<AudioInputProcess> = []
     private var isSleeping = false
     private var isTriggerInFlight = false
+    private var isVerifyingInFlight = false
     private var cooldownUntil: Date = .distantPast
     private var pendingResumeWork: DispatchWorkItem?
     private var pendingRouteWork: DispatchWorkItem?
@@ -148,6 +159,8 @@ public final class WakeDiveController: ObservableObject {
     public func refreshPermissions() {
         hasMicPermission = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         hasAccessibilityPermission = SkydiveTrigger.isAccessibilityTrusted(prompt: false)
+        hasSpeechPermission = SpeechVerifier.isAuthorized
+        supportsOnDeviceSpeech = SpeechVerifier.supportsOnDevice
     }
 
     public func requestMicrophonePermission() {
@@ -176,6 +189,30 @@ public final class WakeDiveController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.refreshPermissions()
         }
+    }
+
+    public func requestSpeechPermission() {
+        switch SpeechVerifier.authorizationStatus {
+        case .notDetermined:
+            SpeechVerifier.requestAuthorization { [weak self] granted in
+                self?.hasSpeechPermission = granted
+                self?.supportsOnDeviceSpeech = SpeechVerifier.supportsOnDevice
+            }
+        case .denied, .restricted:
+            SkydiveTrigger.openSpeechRecognitionSettings()
+        case .authorized:
+            hasSpeechPermission = true
+        @unknown default:
+            break
+        }
+    }
+
+    public func openLogFile() {
+        let url = WakeDiveLog.fileURL
+        if !FileManager.default.fileExists(atPath: url.path) {
+            WakeDiveLog.write("Log opened by user")
+        }
+        NSWorkspace.shared.open(url)
     }
 
     public func refreshDevices() {
@@ -237,8 +274,10 @@ public final class WakeDiveController: ObservableObject {
                 self.gate.reset()
             }
             self.loadedModelPath = manifestURL.path
+            self.targetWakePhrase = eng.manifest.wakeWord
             self.modelDefaultCutoff = eng.defaultCutoff
             self.modelSummary = String(format: "%@ · %d KB INT8", eng.manifest.wakeWord, max(1, bytes / 1024))
+            WakeDiveLog.write("Loaded model: \(eng.manifest.wakeWord) (\(eng.modelURL.lastPathComponent), \(bytes) B, stride=\(eng.info.stride), win=\(eng.slidingWindowSize), cutoff=\(eng.defaultCutoff))")
         } catch {
             engine = nil
             modelSummary = "Load error"
@@ -249,8 +288,8 @@ public final class WakeDiveController: ObservableObject {
     private func handleActiveMicProcessesChanged(_ active: Set<AudioInputProcess>) {
         let wasSkydive = skydiveActive
         let wasOther = !otherActiveApps.isEmpty
-        skydiveActive = active.contains { $0.bundleID == CoreAudioMonitor.skydiveBundleID }
-        otherActiveApps = active.filter { $0.bundleID != CoreAudioMonitor.skydiveBundleID }
+        skydiveActive = active.contains { CoreAudioMonitor.skydiveBundleIDs.contains($0.bundleID) }
+        otherActiveApps = active.filter { !CoreAudioMonitor.skydiveBundleIDs.contains($0.bundleID) }
 
         let nowSkydive = skydiveActive
         let nowOther = !otherActiveApps.isEmpty
@@ -330,6 +369,8 @@ public final class WakeDiveController: ObservableObject {
         capture.processingQueue.sync {
             self.engine?.reset()
             self.gate.reset()
+            self.historyWriteIdx = 0
+            self.historyCount = 0
         }
         do {
             let dev = try capture.start(
@@ -344,12 +385,60 @@ public final class WakeDiveController: ObservableObject {
         }
     }
 
+    private func appendHistoryOnWorkerQueue(_ samples: UnsafeBufferPointer<Int16>) {
+        guard let src = samples.baseAddress, samples.count > 0 else { return }
+        let cap = Self.historyCapacity
+        let n = samples.count
+        if n >= cap {
+            let start = n - cap
+            historyBuf.withUnsafeMutableBufferPointer { dst in
+                guard let base = dst.baseAddress else { return }
+                memcpy(base, src + start, cap * MemoryLayout<Int16>.size)
+            }
+            historyWriteIdx = 0
+            historyCount = cap
+            return
+        }
+        let first = min(n, cap - historyWriteIdx)
+        historyBuf.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            memcpy(base + historyWriteIdx, src, first * MemoryLayout<Int16>.size)
+            if n > first {
+                memcpy(base, src + first, (n - first) * MemoryLayout<Int16>.size)
+            }
+        }
+        historyWriteIdx = (historyWriteIdx + n) % cap
+        historyCount = min(cap, historyCount + n)
+    }
+
+    private func snapshotHistoryOnWorkerQueue() -> [Int16] {
+        guard historyCount > 0 else { return [] }
+        let cap = Self.historyCapacity
+        var out = [Int16](repeating: 0, count: historyCount)
+        let start = (historyWriteIdx - historyCount + cap) % cap
+        let first = min(historyCount, cap - start)
+        historyBuf.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                memcpy(d, s + start, first * MemoryLayout<Int16>.size)
+                if historyCount > first {
+                    memcpy(d + first, s, (historyCount - first) * MemoryLayout<Int16>.size)
+                }
+            }
+        }
+        return out
+    }
+
     private func processAudioOnWorkerQueue(_ samples: UnsafeBufferPointer<Int16>) {
         guard let engine else { return }
 
         configLock.lock()
         let cfg = hotConfig
         configLock.unlock()
+
+        if cfg.verifyWithOnDeviceSpeech {
+            appendHistoryOnWorkerQueue(samples)
+        }
 
         var runInf = true
         let rmsDb: Float
@@ -390,9 +479,10 @@ public final class WakeDiveController: ObservableObject {
         if res.triggered {
             engine.reset(keepFrontendWarm: true)
             let prob = res.maxMeanProbability
+            let shouldVerify = cfg.verifyWithOnDeviceSpeech
             DispatchQueue.main.async { [weak self] in
-                guard let self, Date() >= self.cooldownUntil else { return }
-                self.fireTrigger(reason: String(format: "wake word (%.2f)", prob))
+                guard let self, Date() >= self.cooldownUntil, !self.isTriggerInFlight, !self.isVerifyingInFlight else { return }
+                self.handleStage1Detection(probability: prob, shouldVerify: shouldVerify)
             }
         }
     }
@@ -407,13 +497,61 @@ public final class WakeDiveController: ObservableObject {
         return Float(20.0 * log10(max(sqrt(sumSq / Double(samples.count)), 1e-6)))
     }
 
+    private func handleStage1Detection(probability: Float, shouldVerify: Bool) {
+        let scoreStr = String(format: "%.3f", probability)
+        if shouldVerify && SpeechVerifier.isAuthorized && SpeechVerifier.supportsOnDevice {
+            isVerifyingInFlight = true
+            let phrase = targetWakePhrase
+            let verifier = speechVerifier
+            let cap = capture
+            WakeDiveLog.write("Stage 1 hit (score=\(scoreStr)); capturing tail for on-device Stage-2 check")
+            // Collect 180 ms of trailing audio so the end of "skydive" is inside the buffer.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                guard let self else { return }
+                var snapshot: [Int16] = []
+                cap.processingQueue.sync {
+                    snapshot = self.snapshotHistoryOnWorkerQueue()
+                }
+                Task { [weak self] in
+                    let t0 = CFAbsoluteTimeGetCurrent()
+                    let result = await verifier.verify(pcm16: snapshot, targetPhrase: phrase, timeoutSeconds: 1.4)
+                    let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.isVerifyingInFlight = false
+                        guard self.settings.config.enabled, !self.isSleeping, !self.skydiveActive else { return }
+                        switch result {
+                        case .accepted(let transcript):
+                            WakeDiveLog.write("Stage 2 ACCEPTED in \(ms) ms (score=\(scoreStr), transcript=\"\(transcript)\")")
+                            self.fireTrigger(reason: "wake word \(scoreStr) verified \"\(transcript)\"")
+                        case .rejected(let transcript):
+                            WakeDiveLog.write("Stage 2 REJECTED in \(ms) ms (score=\(scoreStr), transcript=\"\(transcript)\")")
+                            self.cooldownUntil = Date().addingTimeInterval(0.8)
+                            self.lastOutcome = transcript.isEmpty ? "Ignored (no speech)" : "Ignored: \"\(transcript)\""
+                        case .timedOut:
+                            WakeDiveLog.write("Stage 2 TIMED OUT in \(ms) ms (score=\(scoreStr)); ignoring")
+                            self.cooldownUntil = Date().addingTimeInterval(0.8)
+                            self.lastOutcome = "Ignored (verify timeout)"
+                        case .unavailable(let reason):
+                            WakeDiveLog.write("Stage 2 unavailable (\(reason)); falling back to Stage 1 (score=\(scoreStr))")
+                            self.fireTrigger(reason: "wake word \(scoreStr) (stage 2 unavailable)")
+                        }
+                    }
+                }
+            }
+        } else {
+            WakeDiveLog.write("Stage 1 hit (score=\(scoreStr); stage 2 skipped)")
+            fireTrigger(reason: "wake word (\(scoreStr))")
+        }
+    }
+
     private func fireTrigger(reason: String) {
         guard !isTriggerInFlight else { return }
         isTriggerInFlight = true
         cooldownUntil = Date().addingTimeInterval(settings.config.cooldownSeconds)
         state = .triggering
         lastTriggerDate = Date()
-        NSLog("[WakeDive] Triggering Skydive (%@)", reason)
+        WakeDiveLog.write("Triggering Skydive (\(reason))")
 
         let cfg = settings.config
         Task { [weak self] in
@@ -428,7 +566,7 @@ public final class WakeDiveController: ObservableObject {
                 self.isTriggerInFlight = false
                 self.lastOutcome = outcome.summary
                 self.refreshPermissions()
-                NSLog("[WakeDive] Trigger outcome: %@", outcome.summary)
+                WakeDiveLog.write("Trigger outcome: \(outcome.summary)")
 
                 // Re-query Skydive active state immediately in case CoreAudio listener hasn't fired yet
                 self.skydiveActive = CoreAudioMonitor.isSkydiveListening()

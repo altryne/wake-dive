@@ -83,6 +83,9 @@ public struct KeyCombo: Codable, Equatable {
 }
 
 public struct WakeDiveConfig: Codable, Equatable {
+    public static let currentVersion = 2
+
+    public var configVersion: Int = WakeDiveConfig.currentVersion
     public var enabled: Bool = true
     public var inputPolicy: InputDevicePolicy = .builtInPreferred
     public var specificInputUID: String? = nil
@@ -90,7 +93,11 @@ public struct WakeDiveConfig: Codable, Equatable {
 
     // nil uses the probability_cutoff from the loaded model's JSON manifest
     public var cutoffOverride: Float? = nil
-    // micro_frontend + 60 KB INT8 MixedNet uses ~0.06% of one core continuously,
+    // Optional Stage-2 check using Apple's on-device SFSpeechRecognizer.
+    // Only runs when Stage 1 fires (~0.000% idle CPU) to reject false wakes.
+    public var verifyWithOnDeviceSpeech: Bool = true
+
+    // micro_frontend + 60 KB INT8 MixedNet uses ~0.054% of one core continuously,
     // so the silence gate defaults to off to guarantee zero clipping of quiet utterances.
     public var energyGateEnabled: Bool = false
     public var energyGateFloorDb: Float = -50.0
@@ -98,7 +105,7 @@ public struct WakeDiveConfig: Codable, Equatable {
     public var energyGateHangoverSeconds: Double = 1.8
 
     public var pauseDuringSkydive: Bool = true
-    public var pauseDuringOtherMicApps: Bool = false
+    public var pauseDuringOtherMicApps: Bool = true
     public var resumeDelaySeconds: Double = 0.7
     public var cooldownSeconds: Double = 2.5
 
@@ -106,13 +113,53 @@ public struct WakeDiveConfig: Codable, Equatable {
     public var openSkydiveShortcut: KeyCombo = .controlSpace
     public var ensureVoiceMode: Bool = true
     public var voiceToggleShortcut: KeyCombo = .commandD
-    public var voiceVerifyTimeoutSeconds: Double = 2.2
+    public var voiceVerifyTimeoutSeconds: Double = 2.5
     public var appleShortcutName: String = "Open Skydive"
     public var shellCommand: String = ""
     public var playTriggerChime: Bool = false
     public var customModelJSONPath: String? = nil
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let savedVersion = try c.decodeIfPresent(Int.self, forKey: .configVersion) ?? 1
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.inputPolicy = try c.decodeIfPresent(InputDevicePolicy.self, forKey: .inputPolicy) ?? .builtInPreferred
+        self.specificInputUID = try c.decodeIfPresent(String.self, forKey: .specificInputUID)
+        self.bufferFrames = try c.decodeIfPresent(UInt32.self, forKey: .bufferFrames) ?? 4096
+        self.cutoffOverride = try c.decodeIfPresent(Float.self, forKey: .cutoffOverride)
+        self.verifyWithOnDeviceSpeech = try c.decodeIfPresent(Bool.self, forKey: .verifyWithOnDeviceSpeech) ?? true
+        self.energyGateEnabled = try c.decodeIfPresent(Bool.self, forKey: .energyGateEnabled) ?? false
+        self.energyGateFloorDb = try c.decodeIfPresent(Float.self, forKey: .energyGateFloorDb) ?? -50.0
+        self.energyGateMarginDb = try c.decodeIfPresent(Float.self, forKey: .energyGateMarginDb) ?? 6.0
+        self.energyGateHangoverSeconds = try c.decodeIfPresent(Double.self, forKey: .energyGateHangoverSeconds) ?? 1.8
+        self.pauseDuringSkydive = try c.decodeIfPresent(Bool.self, forKey: .pauseDuringSkydive) ?? true
+        self.pauseDuringOtherMicApps = try c.decodeIfPresent(Bool.self, forKey: .pauseDuringOtherMicApps) ?? true
+        self.resumeDelaySeconds = try c.decodeIfPresent(Double.self, forKey: .resumeDelaySeconds) ?? 0.7
+        self.cooldownSeconds = try c.decodeIfPresent(Double.self, forKey: .cooldownSeconds) ?? 2.5
+        self.triggerMode = try c.decodeIfPresent(TriggerActionMode.self, forKey: .triggerMode) ?? .skydiveShortcut
+        self.openSkydiveShortcut = try c.decodeIfPresent(KeyCombo.self, forKey: .openSkydiveShortcut) ?? .controlSpace
+        self.ensureVoiceMode = try c.decodeIfPresent(Bool.self, forKey: .ensureVoiceMode) ?? true
+        self.voiceToggleShortcut = try c.decodeIfPresent(KeyCombo.self, forKey: .voiceToggleShortcut) ?? .commandD
+        self.voiceVerifyTimeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .voiceVerifyTimeoutSeconds) ?? 2.5
+        self.appleShortcutName = try c.decodeIfPresent(String.self, forKey: .appleShortcutName) ?? "Open Skydive"
+        self.shellCommand = try c.decodeIfPresent(String.self, forKey: .shellCommand) ?? ""
+        self.playTriggerChime = try c.decodeIfPresent(Bool.self, forKey: .playTriggerChime) ?? false
+        self.customModelJSONPath = try c.decodeIfPresent(String.self, forKey: .customModelJSONPath)
+
+        // Migrate v1 configs: bump too-short 1.4s voice verification timeout, enable Stage-2
+        // on-device verifier, and default pauseDuringOtherMicApps + ungated capture.
+        if savedVersion < 2 {
+            if self.voiceVerifyTimeoutSeconds < 2.2 {
+                self.voiceVerifyTimeoutSeconds = 2.5
+            }
+            self.verifyWithOnDeviceSpeech = true
+            self.pauseDuringOtherMicApps = true
+            self.energyGateEnabled = false
+        }
+        self.configVersion = WakeDiveConfig.currentVersion
+    }
 }
 
 public final class SettingsStore: ObservableObject {
@@ -132,6 +179,10 @@ public final class SettingsStore: ObservableObject {
         if let data = defaults.data(forKey: Self.key),
            let decoded = try? JSONDecoder().decode(WakeDiveConfig.self, from: data) {
             self.config = decoded
+            // Persist migrated configs immediately so upgraded defaults take effect on disk.
+            if (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["configVersion"] as? Int != WakeDiveConfig.currentVersion {
+                save()
+            }
         } else {
             self.config = WakeDiveConfig()
         }

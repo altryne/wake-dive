@@ -111,4 +111,62 @@ final class WakeDiveCoreTests: XCTestCase {
             XCTAssertLessThan(res.maxMeanProbability, 0.2)
         }
     }
+
+    func testSpeechVerifierMatchesWakePhrase() {
+        let shouldMatch = [
+            "Hey Skydive",
+            "hey, sky dive!",
+            "hey skydive open github",
+            "um hey skydiver",
+            "hay skydive",
+            "a skydive",
+            "okay skydive",
+            "skydive",
+        ]
+        for s in shouldMatch {
+            XCTAssertTrue(SpeechVerifier.matchesWakePhrase(s, target: "Hey Skydive"), "Expected match for: \(s)")
+        }
+
+        let shouldReject = [
+            "",
+            "hey spider man",
+            "hey skype call mom",
+            "hey style guide",
+            "hey siri",
+            "this kind of like a circus",
+            "instead of asking it",
+            "it's just based on it",
+            "did comment",
+            "that's not common's problem",
+            "let us open skydive later",
+            "skydive is awesome",
+            "i went skydiving yesterday",
+            "hey guys welcome to the show",
+        ]
+        for s in shouldReject {
+            XCTAssertFalse(SpeechVerifier.matchesWakePhrase(s, target: "Hey Skydive"), "Expected reject for: \(s)")
+        }
+    }
+
+    func testConfigV1Migration() throws {
+        let v1JSON = """
+        {
+          "enabled": true,
+          "voiceVerifyTimeoutSeconds": 1.4,
+          "pauseDuringOtherMicApps": false,
+          "energyGateEnabled": true,
+          "playTriggerChime": true,
+          "bufferFrames": 2048
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(WakeDiveConfig.self, from: v1JSON)
+        XCTAssertEqual(decoded.configVersion, WakeDiveConfig.currentVersion)
+        XCTAssertEqual(decoded.voiceVerifyTimeoutSeconds, 2.5)
+        XCTAssertTrue(decoded.verifyWithOnDeviceSpeech)
+        XCTAssertTrue(decoded.pauseDuringOtherMicApps)
+        XCTAssertFalse(decoded.energyGateEnabled)
+        // Preserves user preferences
+        XCTAssertTrue(decoded.playTriggerChime)
+        XCTAssertEqual(decoded.bufferFrames, 2048)
+    }
 }

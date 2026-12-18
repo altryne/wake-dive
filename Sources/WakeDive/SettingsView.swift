@@ -107,6 +107,18 @@ struct SettingsView: View {
             .padding(8)
             .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
         }
+        if settings.config.verifyWithOnDeviceSpeech && !controller.hasSpeechPermission && controller.supportsOnDeviceSpeech {
+            HStack {
+                Image(systemName: "checkmark.bubble.fill").foregroundStyle(.blue)
+                Text("Enable on-device Speech to block false wakes (0% idle CPU).")
+                    .font(.caption)
+                Spacer()
+                Button("Enable") { controller.requestSpeechPermission() }
+                    .controlSize(.small)
+            }
+            .padding(8)
+            .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+        }
     }
 
     private var meterRow: some View {
@@ -116,7 +128,7 @@ struct SettingsView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(controller.liveGateOpen ? String(format: "Score %.2f", controller.liveProbability) : "Idle (gated)")
+                Text((controller.liveGateOpen || !settings.config.energyGateEnabled) ? String(format: "Score %.2f", controller.liveProbability) : "Idle (gated)")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -265,9 +277,10 @@ struct SettingsView: View {
 
     private var advancedSection: some View {
         VStack(alignment: .leading, spacing: 6) {
+            Toggle("Double-check phrase on-device", isOn: $settings.config.verifyWithOnDeviceSpeech)
             Toggle("Pause while Skydive is listening", isOn: $settings.config.pauseDuringSkydive)
             Toggle("Pause when another app uses mic", isOn: $settings.config.pauseDuringOtherMicApps)
-            Toggle("Adaptive silence gate (saves CPU)", isOn: $settings.config.energyGateEnabled)
+            Toggle("Adaptive silence gate (optional)", isOn: $settings.config.energyGateEnabled)
             Toggle("Play subtle chime on wake", isOn: $settings.config.playTriggerChime)
             Toggle("Launch at login", isOn: Binding(
                 get: { settings.launchAtLogin },
@@ -291,6 +304,11 @@ struct SettingsView: View {
                 if settings.config.customModelJSONPath != nil {
                     Button("Default") { settings.config.customModelJSONPath = nil }
                 }
+            }
+            HStack {
+                Text("Diagnostics")
+                Spacer()
+                Button("Open Log…") { controller.openLogFile() }
             }
         }
         .font(.caption)

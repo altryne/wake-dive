@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Foundation
 
 public enum TriggerOutcome: Equatable {
@@ -15,12 +16,26 @@ public enum TriggerOutcome: Equatable {
         switch self {
         case .alreadyListening: return "Skydive already listening"
         case .triggeredVoiceConfirmed: return "Skydive opened in voice mode"
-        case .triggeredVoiceToggledConfirmed: return "Skydive opened & switched to voice mode"
-        case .triggeredUnconfirmed: return "Shortcut sent (voice mic not yet confirmed)"
+        case .triggeredVoiceToggledConfirmed: return "Skydive switched to voice mode"
+        case .triggeredUnconfirmed: return "Sent wake hotkey (voice mic not confirmed)"
         case .launchedCustomAction: return "Custom action executed"
         case .needsAccessibilityPermission: return "Grant Accessibility permission in System Settings"
         case .failed(let msg): return "Trigger failed: \(msg)"
         }
+    }
+}
+
+public struct SkydiveWindowInfo: Equatable {
+    public let windowID: Int
+    public let layer: Int
+    public let alpha: Double
+    public let width: Double
+    public let height: Double
+    public let x: Double
+    public let y: Double
+
+    public var description: String {
+        String(format: "#%d layer=%d alpha=%.2f %.0fx%.0f@(%.0f,%.0f)", windowID, layer, alpha, width, height, x, y)
     }
 }
 
@@ -42,6 +57,45 @@ public enum SkydiveTrigger {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    public static func openSpeechRecognitionSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public static func runningSkydiveApp() -> NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: skydiveBundleID).first
+    }
+
+    public static func readLauncherInput() -> String? {
+        CFPreferencesAppSynchronize(skydiveBundleID as CFString)
+        return CFPreferencesCopyAppValue("skydive.launcherInput" as CFString, skydiveBundleID as CFString) as? String
+    }
+
+    /// Returns on-screen, non-trivial compositor windows owned by Skydive.
+    /// Zero permissions required.
+    public static func visibleWindows(pid: pid_t) -> [SkydiveWindowInfo] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var out: [SkydiveWindowInfo] = []
+        for w in list {
+            guard let ownerPID = w[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid else { continue }
+            let alpha = w[kCGWindowAlpha as String] as? Double ?? 0
+            let layer = w[kCGWindowLayer as String] as? Int ?? 0
+            let bounds = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
+            let width = bounds["Width"] as? Double ?? 0
+            let height = bounds["Height"] as? Double ?? 0
+            let x = bounds["X"] as? Double ?? 0
+            let y = bounds["Y"] as? Double ?? 0
+            if alpha > 0.05 && width >= 120 && height >= 40 {
+                let wid = w[kCGWindowNumber as String] as? Int ?? 0
+                out.append(SkydiveWindowInfo(windowID: wid, layer: layer, alpha: alpha, width: width, height: height, x: x, y: y))
+            }
+        }
+        return out
     }
 
     public static func execute(
@@ -69,17 +123,27 @@ public enum SkydiveTrigger {
 
         case .skydiveShortcut:
             if CoreAudioMonitor.isSkydiveListening() {
+                WakeDiveLog.write("Trigger skipped: Skydive is already actively listening")
                 return .alreadyListening
             }
             guard isAccessibilityTrusted(prompt: false) else {
+                WakeDiveLog.write("Trigger blocked: Accessibility permission not granted")
                 return .needsAccessibilityPermission
             }
 
             // Ensure Skydive.app is running
-            if NSRunningApplication.runningApplications(withBundleIdentifier: skydiveBundleID).isEmpty {
-                let launched = await launchSkydiveApp()
-                if launched {
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+            var skydiveApp = runningSkydiveApp()
+            if skydiveApp == nil {
+                WakeDiveLog.write("Skydive.app not running; launching...")
+                if await launchSkydiveApp() {
+                    for _ in 0..<25 {
+                        if let app = runningSkydiveApp() {
+                            skydiveApp = app
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                    try? await Task.sleep(nanoseconds: 400_000_000)
                 }
             }
 
@@ -87,32 +151,202 @@ public enum SkydiveTrigger {
             await releaseMic()
             try? await Task.sleep(nanoseconds: 80_000_000)
 
-            // Send the configured global shortcut to summon Skydive (default Control + Space)
-            await postKeyCombo(config.openSkydiveShortcut)
+            let launcherInput = readLauncherInput() ?? "unknown"
+            let prevFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
+            let initialWindows = skydiveApp.map { visibleWindows(pid: $0.processIdentifier) } ?? []
+            let wasVisible = !initialWindows.isEmpty
+            WakeDiveLog.write("Trigger start: launcherInput=\(launcherInput) wasVisible=\(wasVisible) windows=[\(initialWindows.map(\.description).joined(separator: ", "))] front=\(prevFront)")
 
-            guard config.ensureVoiceMode else {
+            if wasVisible, let app = skydiveApp {
+                // Skydive's overlay is already on screen (likely typing mode or disconnected).
+                // Do NOT press Control+Space first (that would minimize it); switch directly to voice.
+                if config.ensureVoiceMode {
+                    if await ensureVoiceOnVisibleSkydive(app: app, config: config) {
+                        return .triggeredVoiceToggledConfirmed
+                    }
+                }
+                // Still not listening — try cycling the hotkey cleanly (close -> reopen fresh)
+                WakeDiveLog.write("Visible Skydive did not enter voice mode; cycling open shortcut \(config.openSkydiveShortcut.displayString)")
+                await postKeyComboGlobally(config.openSkydiveShortcut)
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                if CoreAudioMonitor.isSkydiveListening() {
+                    return .triggeredVoiceConfirmed
+                }
+                if visibleWindows(pid: app.processIdentifier).isEmpty {
+                    await postKeyComboGlobally(config.openSkydiveShortcut)
+                    return await awaitOpenAndEnsureVoice(app: app, config: config, launcherInput: launcherInput)
+                }
+                logUnconfirmedState(pid: app.processIdentifier)
                 return .triggeredUnconfirmed
             }
 
-            // If Skydive's saved launcher input is explicitly "typing", wait only briefly
-            // before sending Command + D; if it is already "voice", give LiveKitWebRTC
-            // more headroom to connect so we don't prematurely toggle it back to typing.
-            let launcherInput = UserDefaults(suiteName: skydiveBundleID)?.string(forKey: "skydive.launcherInput")
-            let initialWaitSec = (launcherInput == "typing") ? 0.5 : max(0.8, config.voiceVerifyTimeoutSeconds)
-            let waitNs = UInt64(initialWaitSec * 1_000_000_000)
-            if await waitForSkydiveMic(timeoutNs: waitNs) {
-                return .triggeredVoiceConfirmed
+            // Skydive is currently closed/minimized: send its global open hotkey (default Control + Space).
+            await postKeyComboGlobally(config.openSkydiveShortcut)
+            guard let app = skydiveApp ?? runningSkydiveApp() else {
+                return .triggeredUnconfirmed
             }
-
-            // Skydive likely opened in typing mode; send Command + D once to switch to voice mode
-            await postKeyCombo(config.voiceToggleShortcut)
-            let confirmNs = UInt64(max(1.0, config.voiceVerifyTimeoutSeconds) * 1_000_000_000)
-            if await waitForSkydiveMic(timeoutNs: confirmNs) {
-                return .triggeredVoiceToggledConfirmed
-            }
-            return .triggeredUnconfirmed
+            return await awaitOpenAndEnsureVoice(app: app, config: config, launcherInput: launcherInput)
         }
     }
+
+    private static func awaitOpenAndEnsureVoice(
+        app: NSRunningApplication,
+        config: WakeDiveConfig,
+        launcherInput: String
+    ) async -> TriggerOutcome {
+        let pid = app.processIdentifier
+        guard config.ensureVoiceMode else {
+            return .triggeredUnconfirmed
+        }
+
+        // Wait up to 1.0 s for either Skydive's mic or visible window to appear.
+        let appeared = await waitUntil(timeoutSeconds: 1.0) {
+            CoreAudioMonitor.isSkydiveListening() || !visibleWindows(pid: pid).isEmpty
+        }
+        if CoreAudioMonitor.isSkydiveListening() {
+            return .triggeredVoiceConfirmed
+        }
+        guard appeared else {
+            // Skydive never appeared — NEVER send Command+D (would bookmark the browser!).
+            WakeDiveLog.write("Skydive window did not appear after \(config.openSkydiveShortcut.displayString); skipping voice toggle to avoid sending keys to other apps")
+            logUnconfirmedState(pid: pid)
+            return .triggeredUnconfirmed
+        }
+
+        // Re-read launcherInput in case it changed, and give LiveKitWebRTC headroom when already in voice mode
+        // so we don't prematurely toggle it back to typing.
+        let currentInput = readLauncherInput() ?? launcherInput
+        let initialWait = (currentInput == "typing") ? 0.45 : max(2.2, config.voiceVerifyTimeoutSeconds)
+        if await waitForSkydiveMic(timeoutSeconds: initialWait) {
+            return .triggeredVoiceConfirmed
+        }
+
+        // Window is visible, mic is still off -> switch to voice mode strictly on Skydive (never global!).
+        if await ensureVoiceOnVisibleSkydive(app: app, config: config) {
+            return .triggeredVoiceToggledConfirmed
+        }
+
+        logUnconfirmedState(pid: pid)
+        return .triggeredUnconfirmed
+    }
+
+    /// Switches a visible Skydive window into voice mode without ever leaking `⌘D` to another app.
+    /// 1. Tries pressing Skydive's own Voice/Microphone button via Accessibility (AXUIElement).
+    /// 2. Falls back to targeting `voiceToggleShortcut` (default ⌘D) strictly via `CGEvent.postToPid(pid)`
+    ///    after verifying Skydive is still visible on screen (never `.cghidEventTap`).
+    private static func ensureVoiceOnVisibleSkydive(app: NSRunningApplication, config: WakeDiveConfig) async -> Bool {
+        let pid = app.processIdentifier
+        guard !visibleWindows(pid: pid).isEmpty else { return false }
+
+        if let pressedLabel = tryPressVoiceButtonAX(pid: pid) {
+            WakeDiveLog.write("Pressed Skydive AX voice button: \(pressedLabel)")
+            if await waitForSkydiveMic(timeoutSeconds: max(1.8, config.voiceVerifyTimeoutSeconds)) {
+                return true
+            }
+        }
+
+        // Re-check Skydive is still visible before sending PID-targeted shortcut.
+        guard !visibleWindows(pid: pid).isEmpty else { return false }
+
+        // Briefly activate Skydive so its key-window responder handles the PID-targeted shortcut,
+        // while still posting ONLY to `pid` (cannot trigger browser ⌘D bookmark!).
+        let frontBefore = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
+        await MainActor.run {
+            _ = app.activate()
+        }
+        _ = await waitUntil(timeoutSeconds: 0.30) {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        }
+        let frontNow = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
+        WakeDiveLog.write("Sending PID-targeted \(config.voiceToggleShortcut.displayString) to Skydive pid=\(pid) (front \(frontBefore) -> \(frontNow))")
+        await postKeyCombo(config.voiceToggleShortcut, toPID: pid)
+
+        return await waitForSkydiveMic(timeoutSeconds: max(1.8, config.voiceVerifyTimeoutSeconds))
+    }
+
+    // MARK: - Accessibility inspection (Skydive voice button)
+
+    public static func inspectAXButtons(pid: pid_t, maxDepth: Int = 8, maxNodes: Int = 200) -> [(element: AXUIElement, summary: String)] {
+        let appEl = AXUIElementCreateApplication(pid)
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement] else {
+            return []
+        }
+
+        var results: [(AXUIElement, String)] = []
+        var visited = 0
+        var queue: [(AXUIElement, Int)] = windows.map { ($0, 0) }
+
+        while !queue.isEmpty && visited < maxNodes {
+            let (el, depth) = queue.removeFirst()
+            visited += 1
+            let role = axString(el, kAXRoleAttribute) ?? ""
+            if role == kAXButtonRole as String || role == kAXCheckBoxRole as String || role == kAXRadioButtonRole as String || role == "AXToggle" {
+                let title = axString(el, kAXTitleAttribute) ?? ""
+                let desc = axString(el, kAXDescriptionAttribute) ?? ""
+                let help = axString(el, kAXHelpAttribute) ?? ""
+                let ident = axString(el, kAXIdentifierAttribute) ?? ""
+                let joined = [title, desc, help, ident].filter { !$0.isEmpty }.joined(separator: " | ")
+                if !joined.isEmpty {
+                    results.append((el, "\(role): \(joined)"))
+                }
+            }
+            if depth < maxDepth {
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement] {
+                    for c in children {
+                        queue.append((c, depth + 1))
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    private static func tryPressVoiceButtonAX(pid: pid_t) -> String? {
+        let buttons = inspectAXButtons(pid: pid)
+        if !buttons.isEmpty {
+            WakeDiveLog.write("Skydive AX buttons: \(buttons.map(\.summary).prefix(16).joined(separator: "; "))")
+        }
+        let positive = ["voice", "microphone", "unmute", "speak", "talk", "start listening", "dictat"]
+        let negative = ["mute", "stop", "close", "dismiss", "cancel", "end", "typing", "type", "keyboard", "settings", "prefer", "more", "menu", "share", "screen"]
+        for (el, summary) in buttons {
+            let lower = summary.lowercased()
+            // Avoid matching "unmute" as "mute", and require word boundaries for "mic" (not "dynamic").
+            let sanitized = lower.replacingOccurrences(of: "unmute", with: "enableaudio")
+            if negative.contains(where: { sanitized.contains($0) }) { continue }
+            let isMicWord = lower.range(of: #"\bmic\b"#, options: .regularExpression) != nil
+            if isMicWord || positive.contains(where: { lower.contains($0) }) {
+                var enabledRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &enabledRef) == .success,
+                   let enabled = enabledRef as? Bool, !enabled {
+                    continue
+                }
+                if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
+                    return summary
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func axString(_ el: AXUIElement, _ attr: String) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success else { return nil }
+        return ref as? String
+    }
+
+    private static func logUnconfirmedState(pid: pid_t) {
+        let wins = visibleWindows(pid: pid).map(\.description).joined(separator: ", ")
+        let activeMic = CoreAudioMonitor.snapshotActiveInputProcesses(excludingPID: getpid()).map { "\($0.bundleID)(\($0.pid))" }.sorted().joined(separator: ", ")
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
+        let input = readLauncherInput() ?? "unknown"
+        WakeDiveLog.write("Unconfirmed voice state: launcherInput=\(input) front=\(front) windows=[\(wins)] activeMic=[\(activeMic)]")
+    }
+
+    // MARK: - Helpers
 
     private static func launchSkydiveApp() async -> Bool {
         let fm = FileManager.default
@@ -133,25 +367,30 @@ public enum SkydiveTrigger {
             _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: cfg)
             return true
         } catch {
-            NSLog("[WakeDive] Failed to launch Skydive.app: %@", error.localizedDescription)
+            WakeDiveLog.write("Failed to launch Skydive.app: \(error.localizedDescription)")
             return false
         }
     }
 
-    private static func waitForSkydiveMic(timeoutNs: UInt64) async -> Bool {
-        let step: UInt64 = 100_000_000 // 100 ms, only while verifying a trigger
-        var elapsed: UInt64 = 0
-        while elapsed < timeoutNs {
-            if CoreAudioMonitor.isSkydiveListening() {
-                return true
-            }
-            try? await Task.sleep(nanoseconds: step)
-            elapsed += step
+    private static func waitForSkydiveMic(timeoutSeconds: Double) async -> Bool {
+        await waitUntil(timeoutSeconds: timeoutSeconds) {
+            CoreAudioMonitor.isSkydiveListening()
         }
-        return CoreAudioMonitor.isSkydiveListening()
     }
 
-    public static func postKeyCombo(_ combo: KeyCombo) async {
+    private static func waitUntil(timeoutSeconds: Double, condition: () -> Bool) async -> Bool {
+        let stepNs: UInt64 = 100_000_000
+        let totalNs = UInt64(max(0.1, timeoutSeconds) * 1_000_000_000)
+        var elapsed: UInt64 = 0
+        while elapsed < totalNs {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: stepNs)
+            elapsed += stepNs
+        }
+        return condition()
+    }
+
+    public static func postKeyComboGlobally(_ combo: KeyCombo) async {
         let src = CGEventSource(stateID: .hidSystemState)
         let flags = combo.modifierFlags
         let keyDown = CGEvent(keyboardEventSource: src, virtualKey: combo.keyCode, keyDown: true)
@@ -161,6 +400,18 @@ public enum SkydiveTrigger {
         keyDown?.post(tap: .cghidEventTap)
         try? await Task.sleep(nanoseconds: 25_000_000)
         keyUp?.post(tap: .cghidEventTap)
+    }
+
+    public static func postKeyCombo(_ combo: KeyCombo, toPID pid: pid_t) async {
+        let src = CGEventSource(stateID: .privateState)
+        let flags = combo.modifierFlags
+        let keyDown = CGEvent(keyboardEventSource: src, virtualKey: combo.keyCode, keyDown: true)
+        let keyUp = CGEvent(keyboardEventSource: src, virtualKey: combo.keyCode, keyDown: false)
+        keyDown?.flags = flags
+        keyUp?.flags = flags
+        keyDown?.postToPid(pid)
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        keyUp?.postToPid(pid)
     }
 
     private static func runProcess(_ launchPath: String, args: [String]) async -> TriggerOutcome {

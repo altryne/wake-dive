@@ -1,4 +1,5 @@
 import AVFoundation
+import AppKit
 import Foundation
 import WakeDiveCore
 
@@ -44,6 +45,7 @@ func usage() {
       wakedive-cli devices
       wakedive-cli bench-mic --model <manifest.json> [--dylib <path>] [--seconds <int>] [--buffer <frames>] [--no-gate]
       wakedive-cli trigger-status
+      wakedive-cli inspect-skydive
     """
     FileHandle.standardError.write(Data(text.utf8))
 }
@@ -96,9 +98,30 @@ do {
 
     case "trigger-status":
         print("Accessibility trusted:", SkydiveTrigger.isAccessibilityTrusted(prompt: false))
+        print("Speech authorized:", SpeechVerifier.isAuthorized, "supportsOnDevice:", SpeechVerifier.supportsOnDevice)
         print("Skydive mic active:", CoreAudioMonitor.isSkydiveListening())
         let active = CoreAudioMonitor.snapshotActiveInputProcesses(excludingPID: getpid())
         print("Other active mic processes:", active.map(\.bundleID).sorted())
+
+    case "inspect-skydive":
+        print("Accessibility trusted:", SkydiveTrigger.isAccessibilityTrusted(prompt: false))
+        print("launcherInput:", SkydiveTrigger.readLauncherInput() ?? "nil")
+        print("frontmost:", NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil")
+        print("micActive:", CoreAudioMonitor.isSkydiveListening())
+        if let app = SkydiveTrigger.runningSkydiveApp() {
+            let pid = app.processIdentifier
+            print("Skydive PID:", pid, "isActive:", app.isActive)
+            let wins = SkydiveTrigger.visibleWindows(pid: pid)
+            print("Visible windows (\(wins.count)):")
+            for w in wins { print("  \(w.description)") }
+            if SkydiveTrigger.isAccessibilityTrusted(prompt: false) {
+                let btns = SkydiveTrigger.inspectAXButtons(pid: pid)
+                print("AX buttons (\(btns.count)):")
+                for b in btns { print("  \(b.summary)") }
+            }
+        } else {
+            print("Skydive not running")
+        }
 
     case "score":
         guard let modelURL, let dylibURL else {
