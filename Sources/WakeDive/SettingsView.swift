@@ -12,7 +12,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             header
             permissionBanners
-            meterRow
+            MeterRowView(meter: controller.meter, energyGateEnabled: settings.config.energyGateEnabled)
             Divider()
             quickActions
             Divider()
@@ -29,14 +29,6 @@ struct SettingsView: View {
         }
         .padding(14)
         .frame(width: 340)
-        .onAppear {
-            controller.isMeterVisible = true
-            controller.refreshPermissions()
-            controller.refreshDevices()
-        }
-        .onDisappear {
-            controller.isMeterVisible = false
-        }
     }
 
     private var header: some View {
@@ -96,10 +88,15 @@ struct SettingsView: View {
             .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
         }
         if settings.config.triggerMode == .skydiveShortcut && !controller.hasAccessibilityPermission {
-            HStack {
-                Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
-                Text("Accessibility needed to send \(settings.config.openSkydiveShortcut.displayString).")
-                    .font(.caption)
+            HStack(alignment: .top) {
+                Image(systemName: "hand.raised.fill").foregroundStyle(.orange).padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Accessibility needed to send \(settings.config.openSkydiveShortcut.displayString).")
+                        .font(.caption)
+                    Text("After an update, remove (−) and re-add Wake Dive in Accessibility if toggling doesn't clear this.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("Enable") { controller.requestAccessibilityPermission() }
                     .controlSize(.small)
@@ -118,34 +115,6 @@ struct SettingsView: View {
             }
             .padding(8)
             .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
-        }
-    }
-
-    private var meterRow: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Level")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text((controller.liveGateOpen || !settings.config.energyGateEnabled) ? String(format: "Score %.2f", controller.liveProbability) : "Idle (gated)")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-            GeometryReader { geo in
-                let norm = max(0, min(1, Double((controller.liveRmsDb + 70) / 60)))
-                let prob = max(0, min(1, Double(controller.liveProbability)))
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.08))
-                    Capsule()
-                        .fill(controller.liveGateOpen ? Color.accentColor.opacity(0.45) : Color.secondary.opacity(0.25))
-                        .frame(width: geo.size.width * norm)
-                    Capsule()
-                        .fill(Color.purple)
-                        .frame(width: geo.size.width * prob, height: 3)
-                }
-            }
-            .frame(height: 6)
         }
     }
 
@@ -382,5 +351,38 @@ struct ShortcutRecorderButton: View {
             self.monitor = nil
         }
         recording = false
+    }
+}
+
+private struct MeterRowView: View {
+    @ObservedObject var meter: MeterState
+    let energyGateEnabled: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Level")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text((meter.gateOpen || !energyGateEnabled) ? String(format: "Score %.2f", meter.probability) : "Idle (gated)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            GeometryReader { geo in
+                let norm = max(0, min(1, Double((meter.rmsDb + 70) / 60)))
+                let prob = max(0, min(1, Double(meter.probability)))
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.08))
+                    Capsule()
+                        .fill(meter.gateOpen ? Color.accentColor.opacity(0.45) : Color.secondary.opacity(0.25))
+                        .frame(width: geo.size.width * norm)
+                    Capsule()
+                        .fill(Color.purple)
+                        .frame(width: geo.size.width * prob, height: 3)
+                }
+            }
+            .frame(height: 6)
+        }
     }
 }

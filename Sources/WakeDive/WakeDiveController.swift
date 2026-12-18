@@ -45,8 +45,16 @@ public enum ListenerState: Equatable {
     }
 }
 
+public final class MeterState: ObservableObject {
+    @Published public var rmsDb: Float = -90
+    @Published public var probability: Float = 0
+    @Published public var gateOpen: Bool = false
+    public init() {}
+}
+
 public final class WakeDiveController: ObservableObject {
     public let settings: SettingsStore
+    public let meter = MeterState()
 
     @Published public private(set) var state: ListenerState = .stopped
     @Published public private(set) var hasMicPermission: Bool = false
@@ -58,9 +66,6 @@ public final class WakeDiveController: ObservableObject {
     @Published public private(set) var modelDefaultCutoff: Float = 0.85
     @Published public private(set) var lastOutcome: String = ""
     @Published public private(set) var lastTriggerDate: Date? = nil
-    @Published public private(set) var liveRmsDb: Float = -90
-    @Published public private(set) var liveProbability: Float = 0
-    @Published public private(set) var liveGateOpen: Bool = false
 
     // Atomic-ish visibility gate: when popover is closed, zero main-thread meter updates are sent.
     private let meterLock = NSLock()
@@ -156,11 +161,21 @@ public final class WakeDiveController: ObservableObject {
         state = .stopped
     }
 
-    public func refreshPermissions() {
-        hasMicPermission = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        hasAccessibilityPermission = SkydiveTrigger.isAccessibilityTrusted(prompt: false)
-        hasSpeechPermission = SpeechVerifier.isAuthorized
-        supportsOnDeviceSpeech = SpeechVerifier.supportsOnDevice
+    public func refreshPermissions(reconcileIfMicChanged: Bool = false) {
+        let newMic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        let micChanged = newMic != hasMicPermission
+        if micChanged { hasMicPermission = newMic }
+        let newAX = SkydiveTrigger.isAccessibilityTrusted(prompt: false)
+        if newAX != hasAccessibilityPermission { hasAccessibilityPermission = newAX }
+        let newSpeech = SpeechVerifier.isAuthorized
+        if newSpeech != hasSpeechPermission { hasSpeechPermission = newSpeech }
+        if !supportsOnDeviceSpeech || !newSpeech {
+            let sup = SpeechVerifier.supportsOnDevice
+            if sup != supportsOnDeviceSpeech { supportsOnDeviceSpeech = sup }
+        }
+        if reconcileIfMicChanged && micChanged {
+            reconcile()
+        }
     }
 
     public func requestMicrophonePermission() {
@@ -465,13 +480,14 @@ public final class WakeDiveController: ObservableObject {
 
         if isMeterVisible {
             let now = CFAbsoluteTimeGetCurrent()
-            if now - lastMeterEmit >= 0.08 {
+            if now - lastMeterEmit >= 0.10 {
                 lastMeterEmit = now
                 let prob = res.maxMeanProbability
                 DispatchQueue.main.async { [weak self] in
-                    self?.liveRmsDb = rmsDb
-                    self?.liveProbability = prob
-                    self?.liveGateOpen = gateOpen
+                    guard let self, self.isMeterVisible else { return }
+                    self.meter.rmsDb = rmsDb
+                    self.meter.probability = prob
+                    self.meter.gateOpen = gateOpen
                 }
             }
         }

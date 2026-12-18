@@ -4,13 +4,14 @@ import SwiftUI
 import WakeDiveCore
 
 @main
-final class WakeDiveAppDelegate: NSObject, NSApplicationDelegate {
+final class WakeDiveAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var controller: WakeDiveController!
     private var settings: SettingsStore!
     private var stateCancellable: AnyCancellable?
     private var clickOutsideMonitor: Any?
+    private var permissionPollTimer: Timer?
 
     static func main() {
         let app = NSApplication.shared
@@ -44,6 +45,7 @@ final class WakeDiveAppDelegate: NSObject, NSApplicationDelegate {
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = false
+        popover.delegate = self
         popover.contentViewController = NSHostingController(
             rootView: SettingsView(controller: controller, settings: settings)
         )
@@ -122,9 +124,45 @@ final class WakeDiveAppDelegate: NSObject, NSApplicationDelegate {
 
     private func closePopover() {
         popover.performClose(nil)
+        cleanupPopoverObservers()
+    }
+
+    private func cleanupPopoverObservers() {
+        controller.isMeterVisible = false
+        permissionPollTimer?.invalidate()
+        permissionPollTimer = nil
         if let m = clickOutsideMonitor {
             NSEvent.removeMonitor(m)
             clickOutsideMonitor = nil
+        }
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        controller.isMeterVisible = true
+        controller.refreshPermissions(reconcileIfMicChanged: true)
+        controller.refreshDevices()
+        startPermissionPollIfNeeded()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        cleanupPopoverObservers()
+    }
+
+    private func startPermissionPollIfNeeded() {
+        permissionPollTimer?.invalidate()
+        permissionPollTimer = nil
+        guard !controller.hasMicPermission || !controller.hasAccessibilityPermission else { return }
+        permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] t in
+            guard let self, self.popover.isShown else {
+                t.invalidate()
+                self?.permissionPollTimer = nil
+                return
+            }
+            self.controller.refreshPermissions(reconcileIfMicChanged: true)
+            if self.controller.hasMicPermission && self.controller.hasAccessibilityPermission {
+                t.invalidate()
+                self.permissionPollTimer = nil
+            }
         }
     }
 
