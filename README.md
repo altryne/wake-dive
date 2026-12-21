@@ -5,43 +5,67 @@
 <h1 align="center">Wake Dive</h1>
 
 <p align="center">
-  Say <strong>"Hey Skydive"</strong> and a tiny menu bar app opens OpenAI Skydive straight into voice mode.
+  <strong>Say "Hey Skydive." Keep your hands where they are.</strong><br>
+  A tiny, fully local wake word for OpenAI Skydive on your Mac.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0D5BFF?style=flat-square" alt="macOS 14+ Apple Silicon">
-  <img src="https://img.shields.io/badge/model-60.9%20KB%20INT8-1AB2FF?style=flat-square" alt="60.9 KB INT8 model">
-  <img src="https://img.shields.io/badge/engine%20CPU-0.020%25%20of%201%20core-0A8F5B?style=flat-square" alt="0.020% of 1 core">
-  <img src="https://img.shields.io/badge/license-Apache--2.0-555555?style=flat-square" alt="Apache-2.0">
+  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0D5BFF?style=flat-square" alt="macOS 14+ on Apple Silicon">
+  <img src="https://img.shields.io/badge/app-~3.1%20MB-1AB2FF?style=flat-square" alt="App bundle: about 3.1 MB">
+  <img src="https://img.shields.io/badge/model-60.9%20KB%20INT8-1AB2FF?style=flat-square" alt="Wake-word model: 60.9 KB INT8">
+  <img src="https://img.shields.io/badge/engine%20CPU%20(M4)-0.016%25%20of%201%20core-0A8F5B?style=flat-square" alt="Engine CPU on M4: 0.016% of 1 core">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555?style=flat-square" alt="License: Apache-2.0"></a>
 </p>
 
-Skydive's voice mode is great until it disconnects itself and never comes back on. I wanted to just say its name and have it ready again, without running yet another heavy always-on listener. So Wake Dive is small on purpose: one native app, a 60.9 KB model, everything on-device, no cloud calls.
+The whole point of Skydive is controlling your computer with no hands. Then it disconnects, and you have to reach over and hit `⌃Space`, or hunt for a tiny mic icon, to get your hands-free assistant back.
 
-## How light is it?
+So we built Wake Dive. Say **"Hey Skydive"** and you're back in voice mode. It lives in your menu bar, and all the listening happens on your Mac.
 
-| | Result |
+## You won't notice it running
+
+An always-on listener has no business showing up in Activity Monitor. We trained a custom wake-word model with just `26,049` parameters, small enough to fit in L1 cache, then wrote an ARM64 NEON engine (`vdotq_s32`) to run it. Apple Accelerate (`vDSP`) handles the audio math. There's no Python, Electron, or TFLite runtime.
+
+| | |
 |---|---|
-| App bundle | **~3.1 MB** native Swift + C++. No third-party runtime dylibs, no Python, no Electron, no TFLite runtime. |
-| Wake-word model | **60.9 KB** INT8, `26,049` params. Fits in L1 cache. |
-| Engine alone (300 s of audio, 10,000 inferences) | **0.016% of 1 core** on M4 (`0.049 s`, 6,122× real-time). On M3 Max: **0.020%** on a P-core (`0.060 s`, 5,017× real-time), **0.088%** on an E-core (`0.264 s`). |
-| Live mic (M3 Max, `4096`-frame buffer, 10 s, ungated) | **0.25% of 1 core** (`0.15%` user + `0.10%` kernel), `11.7 Hz` wakeups, `19.7 MB` RSS (`wakedive-cli`) |
-| For reference: macOS default `512`-frame buffer | `0.92%` of 1 core, `93.7 Hz` wakeups (earlier `wakedive-cli` check) |
+| **App bundle** | `~3.1 MB`, native Swift + C++, zero third-party runtime dylibs |
+| **Wake-word model** | `60.9 KB` INT8 |
+| **Engine alone, M4** | **`0.016%` of 1 core** (`0.049 s` for 300 s of audio, 6,122× real-time) |
+| **Engine alone, M3 Max P-core** | **`0.020%` of 1 core** (`0.060 s`, 5,017× real-time) |
+| **Engine alone, M3 Max E-core** | **`0.088%` of 1 core** (`0.264 s`) |
+| **Live mic, end to end, M3 Max** | **`0.25%` of 1 core** (`0.15%` user + `0.10%` kernel), `11.7 Hz` wakeups, `19.7 MB` RSS |
+| *Baseline: macOS default `512`-frame buffer* | *`0.92%` of 1 core, `93.7 Hz` wakeups* |
 
-## How it stays out of your way
+<sub>Engine runs cover 10,000 inferences. Live mic was measured with <code>wakedive-cli</code> over 10 s, ungated, with a <code>4096</code>-frame buffer. The baseline comes from an earlier <code>wakedive-cli</code> check.</sub>
 
-- **No interpreter.** A small ARM64 NEON engine (`vdotq_s32`) reads the `.tflite` FlatBuffer directly into mirrored ring buffers and streams it. Apple Accelerate (`vDSP`) handles resampling and FFTs.
-- **Few wakeups.** Audio arrives in `~85 ms` bursts (`4096` frames at 48 kHz, scaled to `1024` frames on 16 kHz USB mics so webcams don't add lag). The audio callback is lock-free, and processing runs single-threaded on an efficiency core.
-- **Optional silence skip** with a `0.85 s` pre-roll buffer. It's off by default, since continuous listening already costs `0.15%` user CPU.
-- **Optional Voice Match.** Click **Set up…** to record five `"Hey Skydive"` samples so only your voice wakes Skydive. It downloads the Apache-2.0 [3D-Speaker](https://github.com/modelscope/3D-Speaker) CAM++ Core ML model (`6.6 MB`, INT8, SHA-256 verified) once from the [`models-v1`](https://github.com/altryne/wake-dive/releases/tag/models-v1) release, runs locally on CPU in `~3-6 ms` alongside the speech check (`0%` idle CPU, lazy-loaded), and stores your voiceprint locally in `~/Library/Application Support/WakeDive/voiceprint.json` (`0600`).
-- **Optional double-check.** On-device `SFSpeechRecognizer` only runs *after* the model fires, so it costs `0%` while idle. Turning it on lowers the wake threshold from `0.96` to `0.90` for easier detection (and falls back to `0.96` if macOS Dictation is disabled).
-- **Mic closes completely** (0% audio CPU) while Skydive is talking, while another app uses your mic, during sleep, or when your display is off, locked, or switched away. Dictation apps like Hex that keep a mic warm get a one-click **Ignore**; passive visualizers like Codex's `system-audio-spectrum` are ignored automatically.
-- **Multi-Mac aware.** Got a laptop and a Mac mini? A Mac with keyboard or mouse input in the last 30 minutes (configurable) triggers right away. A dormant Mac does a `250 ms` UDP check on the local network first (no idle traffic), so only the Mac you're using opens Skydive.
-- **AirPods stay in stereo.** It defaults to the built-in mic, or the default non-Bluetooth external mic on a Mac mini.
-- **No idle UI.** No Dock icon, no background timers. The level meter only updates while the popover is open.
+## Only you, only when you mean it
+
+**Your voice only (optional).** Turn on Voice Match and other people saying "Hey Skydive" get ignored. Click **Set up…** and record the phrase five times.
+
+- It uses [3D-Speaker](https://github.com/modelscope/3D-Speaker)'s `CAM++` Core ML model (INT8 weights, FP32 compute), a one-time `6.55 MB` download from the [`models-v1`](https://github.com/altryne/wake-dive/releases/tag/models-v1) release, verified by SHA-256.
+- Matching takes `~3-6 ms` on CPU (`4.1 ms` on M4), alongside the speech check. It loads only when needed and uses `0%` CPU at idle.
+- If the voice doesn't match, nothing opens. Your voiceprint stays in `~/Library/Application Support/WakeDive/voiceprint.json`, readable only by your user (`0600`).
+
+**Few false wakes.** The model trained against 16,000 deliberately confusing clips and had `0` false positives across 6 phase-hours of held-out speech at the `0.96` threshold. If you allow Speech Recognition, Apple's on-device `SFSpeechRecognizer` double-checks each hit. That lets the threshold drop to `0.90` for easier detection, and it costs nothing while idle. If macOS Dictation is disabled, the threshold goes back to `0.96`.
+
+**No stray shortcuts.** Skydive might be in typing mode, or parked on its disconnected `"Control computer"` pill. Wake Dive presses Skydive's own voice button through Accessibility. If that fails, it sends `⌘D` to Skydive's process only, so it never bookmarks a browser tab. Then it checks CoreAudio and Accessibility for signs that voice mode is live.
+
+**The right Mac answers.** Have a laptop and a Mac mini in the same room? The one with keyboard or mouse input in the last 30 minutes (configurable) triggers right away. A dormant Mac first does a `250 ms` UDP check on your local network. There's no network traffic between wakes.
+
+**Closed when you're away.** The mic shuts off completely (`0%` audio CPU) when your Mac sleeps, or when the display is off, locked, or switched away.
+
+**Your audio stays put.** Nothing is ever uploaded. The app's only internet request is that optional Voice Match download.
+
+## It also stays out of your way
+
+- **Plays nice with other apps.** The mic closes while Skydive talks or another app is recording. Dictation apps like Hex that keep the mic warm get a one-click **Ignore**, and Codex's `com.openai.codex.system-audio-spectrum` is ignored automatically.
+- **Leaves your AirPods in full stereo.** It listens on the built-in mic, or on a Mac mini, your default non-Bluetooth external mic.
+- **Wakes the CPU less often.** Audio arrives in `~85 ms` bursts (`4096` frames at 48 kHz, scaled to `1024` at 16 kHz for USB webcams). The callback is lock-free, and one efficiency-core worker does the rest.
+- **Can skip silence.** An optional gate keeps a `0.85 s` pre-roll so your first syllable survives. It's off by default because listening is already so cheap.
+- **Has almost no UI.** No Dock icon, no idle timers. The level meter only updates while the popover is open.
 
 ## Install
 
-Requires **macOS 14.0+ on Apple Silicon**. A signed `.dmg` will be on [Releases](https://github.com/altryne/wake-dive/releases) once published. To build from source you need Xcode Command Line Tools (`swift`); `build_app.sh` handles the `MacOSX.sdk` fallback on CLT-only macOS 27 for you.
+You need **macOS 14.0+ on Apple Silicon** and Xcode Command Line Tools. There's no signed `.dmg` yet (the `models-v1` release only holds the optional Voice Match model), so for now you build it yourself:
 
 ```bash
 git clone https://github.com/altryne/wake-dive.git && cd wake-dive
@@ -49,37 +73,45 @@ git clone https://github.com/altryne/wake-dive.git && cd wake-dive
 open /Applications/WakeDive.app
 ```
 
-To keep Accessibility approved across rebuilds, sign with your own identity: `CODESIGN_ID="…" CODESIGN_KEYCHAIN=~/Library/Keychains/login.keychain-db ./scripts/build_app.sh --install`. Only set `BUNDLE_TFLITE=1` if you want to bundle `libtensorflowlite_c.dylib` for a custom non-MixedNet `.tflite` model. `scripts/release.sh` builds a signed, notarized `.dmg` locally, and `--publish` uploads it to GitHub Releases.
+On first launch, macOS asks for:
 
-On first launch, macOS will ask for a few permissions:
-
-- **Microphone**, to hear the wake phrase.
-- **Accessibility**, to open Skydive with `⌃Space` and switch it to voice mode. Click **Enable** and a small floating window appears so you can drag the Wake Dive icon straight into System Settings. If Skydive is already open in typing mode (or showing its disconnected `"Control computer"` pill), Wake Dive presses its voice button via Accessibility, falls back to a `⌘D` sent only to Skydive's process so shortcuts never leak into your browser, and confirms the active voice UI via both CoreAudio and Accessibility.
+- **Microphone**, to hear you.
+- **Accessibility**, to open Skydive and switch it to voice. Click **Enable** and a small floating window lets you drag the Wake Dive icon straight into System Settings.
 - **Speech Recognition** (optional), for the on-device double-check.
-- **Local Network**, only if you run it on more than one Mac.
+- **Local Network** (optional), if you use more than one Mac.
 
-*(macOS shows its standard orange menu bar indicator while Wake Dive is actively listening.)*
+You'll see the standard orange mic indicator in the menu bar whenever Wake Dive is listening. That's macOS doing its job.
 
-## How the model was trained
+<details>
+<summary><strong>Build notes: signing, custom models, releases</strong></summary>
 
-The model is [microWakeWord](https://github.com/kahrendt/microWakeWord) v2 (`MixedNet`, quantized to INT8). It learned from **26,000** synthetic `"Hey Skydive"` clips made with Piper across 1,000+ US, UK, and multi-accent voices, **16,000** hard negatives across 187 confusable phrases, and **26,000** everyday conversational negatives across 12,000 phrases, with accented voices balanced on both sides. Clips got room reverb, music, and background noise mixed in, then trained for 40,000 steps against ambient speech, noise, and MUSAN.
+- Set `CODESIGN_ID` and `CODESIGN_KEYCHAIN` to sign with your own identity, so Accessibility stays approved across rebuilds.
+- Set `BUNDLE_TFLITE=1` only if you're bringing a custom non-MixedNet `.tflite` model.
+- `scripts/release.sh` builds a signed, notarized `.dmg` locally. Add `--publish` to upload it to GitHub Releases.
+- On macOS 27 with only Command Line Tools, `build_app.sh` handles the `MacOSX.sdk` fallback for you.
 
-How it holds up:
+</details>
 
-- **0 false positives across 6 phase-hours** of held-out conversational speech at `0.96` (model alone, no double-check).
-- **95.12% recall at 0.00 false accepts/hr** at `0.98` on the noisy DiPCo test set (`96.46%` at `0.375` FA/hr at `0.93`).
-- **37/40 recall with 0/30 false positives** on unseen macOS voices. The 3 misses are legacy robotic formant voices.
+## How we trained the wake word
 
-Full numbers are in [Models/MODEL_CARD.md](Models/MODEL_CARD.md), and the scripts to train your own are in [`training/`](training/).
+Nobody sat in a booth saying "Hey Skydive" 26,000 times. Piper did, in more than 1,000 synthetic voices. We added 16,000 hard negatives built from 187 phrases that sound a bit too close, plus 26,000 clips of everyday speech from 12,000 phrases. Then we mixed in room reverb, music, and noise, and trained a [microWakeWord](https://github.com/kahrendt/microWakeWord) v2 model (`MixedNet`, INT8) for 40,000 steps.
+
+- **Everyday speech:** `0` false positives across 6 phase-hours at `0.96` (2 hours of held-out audio, tested at all 3 frame alignments).
+- **Noisy dinner parties (DiPCo):** `95.12%` recall at `0.00` false accepts/hr at `0.98`, or `96.46%` at `0.375`/hr at `0.93`.
+- **macOS voices it had never heard:** `37/40` recall with `0/30` false positives. The 3 misses are legacy robotic formant voices.
+
+The full evaluation is in the [model card](Models/MODEL_CARD.md), and the scripts to train your own are in [`training/`](training/).
 
 ## Credits
 
-Thanks to **[CoreWeave](https://www.coreweave.com/)** for the GPUs. The whole training run took about 58 minutes on an RTX PRO 6000 Blackwell sandbox.
+Thank you to **[CoreWeave](https://www.coreweave.com/)** for the GPUs. The whole run took about 58 minutes on an RTX PRO 6000 Blackwell sandbox.
 
 Built as part of **[The Forge](https://thursdai.news/forge)**.
 
 ## License
 
-The app and training scripts are [Apache-2.0](LICENSE), including Apache-2.0 / BSD-3-Clause TFLite Micro frontend components. The optional Voice Match model is converted from [3D-Speaker](https://github.com/modelscope/3D-Speaker) (`CAM++`, VoxCeleb, Apache-2.0). The pretrained `Models/hey_skydive.tflite` weights are for non-commercial personal use only; see [Models/MODEL_CARD.md](Models/MODEL_CARD.md).
+- **App and training scripts:** [Apache-2.0](LICENSE), including Apache-2.0 / BSD-3-Clause TFLite Micro frontend components.
+- **Voice Match model (optional):** Apache-2.0, converted from [3D-Speaker](https://github.com/modelscope/3D-Speaker) `CAM++` (VoxCeleb).
+- **Wake-word weights (`Models/hey_skydive.tflite`):** non-commercial personal use only. See the [model card](Models/MODEL_CARD.md).
 
 *Wake Dive is an independent project and is not affiliated with or endorsed by OpenAI.*

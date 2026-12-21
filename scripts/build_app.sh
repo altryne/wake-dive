@@ -62,7 +62,7 @@ else
   echo "WARNING: Models/hey_skydive.{json,tflite} not found; app will require selecting a custom model."
 fi
 
-# Optionally bundle the Voice Match Core ML model if pre-fetched locally (default stays ~2.6 MB;
+# Optionally bundle the Voice Match Core ML model if pre-fetched locally (default stays ~3.1 MB;
 # otherwise Wake Dive downloads & compiles it once on-demand when the user sets up Voice Match).
 if [ -d "$ROOT/Models/speaker_id.mlmodelc" ]; then
   cp -R "$ROOT/Models/speaker_id.mlmodelc" "$APP_DIR/Contents/Resources/Models/"
