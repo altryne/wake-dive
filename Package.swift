@@ -54,6 +54,7 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("IOKit"),
+                .linkedFramework("CoreML"),
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("Speech"),
             ]

@@ -11,8 +11,11 @@ build/
 __pycache__/
 *.pyc
 
-# Downloaded prebuilt binary (fetched reproducibly via scripts/fetch_deps.sh)
+# Downloaded prebuilt binaries / optional models
 Vendor/lib/libtensorflowlite_c.dylib
+Models/*.mlpackage/
+Models/*.mlmodelc/
+Models/*.zip
 
 # Temporary scratch / training logs & intermediate artifacts
 training/runs/

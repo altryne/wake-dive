@@ -286,7 +286,23 @@ final class WakeDiveCoreTests: XCTestCase {
             "AXButton: Expand voice input | Expand voice input",
             "AXButton: Stop Skydive",
         ]))
+        XCTAssertTrue(SkydiveTrigger.isVoiceUIAlreadyActive(buttonSummaries: [
+            "AXButton: Cancel voice connection",
+            "AXButton: Stop Skydive",
+        ]))
+        XCTAssertTrue(SkydiveTrigger.isVoiceUIAlreadyActive(buttonSummaries: [
+            "AXButton: Starting voice",
+        ]))
+        XCTAssertTrue(SkydiveTrigger.isVoiceUIAlreadyActive(buttonSummaries: [
+            "AXButton: Mute microphone",
+            "AXButton: Mute Remote Playback",
+        ]))
+        // Disconnected "Control computer" pill shows Stop Skydive + Speak to Skydive
         XCTAssertFalse(SkydiveTrigger.isVoiceUIAlreadyActive(buttonSummaries: [
+            "AXButton: Stop Skydive",
+            "AXButton: Speak to Skydive | Speak to Skydive",
+        ]))
+        XCTAssertTrue(SkydiveTrigger.hasDormantVoicePrompt(buttonSummaries: [
             "AXButton: Stop Skydive",
             "AXButton: Speak to Skydive | Speak to Skydive",
         ]))
@@ -294,6 +310,103 @@ final class WakeDiveCoreTests: XCTestCase {
             "AXButton: Expand voice input",
             "AXButton: Speak to Skydive",
         ]))
+        XCTAssertFalse(SkydiveTrigger.isVoiceUIAlreadyActive(buttonSummaries: [
+            "AXButton: Unmute microphone",
+        ]))
+        XCTAssertFalse(SkydiveTrigger.isVoiceUIAlreadyActive(buttonSummaries: [
+            "AXButton: Unmute Remote Playback",
+        ]))
+        XCTAssertFalse(SkydiveTrigger.hasDormantVoicePrompt(buttonSummaries: [
+            "AXButton: Unmute Remote Playback",
+            "AXButton: Expand voice input",
+        ]))
+    }
+
+    func testConfigV5MigrationAndVoiceMatchOverrides() throws {
+        let v4JSON = """
+        {
+          "configVersion": 4,
+          "coordinateAcrossMacs": false
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(WakeDiveConfig.self, from: v4JSON)
+        XCTAssertEqual(decoded.configVersion, WakeDiveConfig.currentVersion)
+        XCTAssertFalse(decoded.coordinateAcrossMacs)
+        XCTAssertTrue(decoded.requireVoiceMatch)
+        XCTAssertEqual(decoded.voiceMatchThreshold, 0.34, accuracy: 0.001)
+
+        let v5Custom = """
+        {
+          "configVersion": 5,
+          "requireVoiceMatch": false,
+          "voiceMatchThreshold": 0.48
+        }
+        """.data(using: .utf8)!
+        let custom = try JSONDecoder().decode(WakeDiveConfig.self, from: v5Custom)
+        XCTAssertFalse(custom.requireVoiceMatch)
+        XCTAssertEqual(custom.voiceMatchThreshold, 0.48, accuracy: 0.001)
+    }
+
+    func testKaldiFbankShapeAndCMN() {
+        var pcm = [Int16](repeating: 0, count: 16_000)
+        for i in 0..<pcm.count {
+            let t = Double(i) / 16_000.0
+            pcm[i] = Int16((sin(2 * .pi * 440 * t) + 0.5 * sin(2 * .pi * 1320 * t)) * 6000.0)
+        }
+        let fb = KaldiFbank.extract(pcm16: pcm, applyCMN: true)
+        XCTAssertEqual(fb.frames, 100)
+        XCTAssertEqual(fb.data.count, 100 * 80)
+        XCTAssertTrue(fb.data.allSatisfy(\.isFinite))
+        // Each mel bin should be zero-mean after CMN
+        for b in [0, 19, 39, 79] {
+            var sum: Float = 0
+            for f in 0..<fb.frames { sum += fb.data[f * 80 + b] }
+            XCTAssertEqual(sum / Float(fb.frames), 0, accuracy: 1e-4)
+        }
+    }
+
+    func testSpeakerTrimSilence() {
+        // Pure silence -> rejected
+        let silent = [Int16](repeating: 0, count: 16_000)
+        XCTAssertTrue(SpeakerVerifier.trimSilence(silent).samples.isEmpty)
+
+        // 0.5 s silence + 0.6 s tone + 0.5 s silence -> trimmed to ~0.72 s
+        var clip = [Int16](repeating: 0, count: 25_600)
+        for i in 8_000..<17_600 {
+            clip[i] = Int16(sin(Double(i) * 0.18) * 9000.0)
+        }
+        let trimmed = SpeakerVerifier.trimSilence(clip)
+        XCTAssertGreaterThanOrEqual(trimmed.samples.count, 9_600)
+        XCTAssertLessThanOrEqual(trimmed.samples.count, 13_000)
+        XCTAssertGreaterThan(trimmed.rmsDb, -25)
+    }
+
+    func testVoiceprintCentroidPerDeviceAndPersistence() throws {
+        let s1 = VoiceSample(deviceName: "MacBook", durationSeconds: 0.9, rmsDb: -22, embedding: [1, 0, 0, 0])
+        let s2 = VoiceSample(deviceName: "MacBook", durationSeconds: 0.9, rmsDb: -22, embedding: [0.98, 0.2, 0, 0])
+        let s3 = VoiceSample(deviceName: "MacBook", durationSeconds: 0.9, rmsDb: -22, embedding: [0.98, -0.2, 0, 0])
+        let s4 = VoiceSample(deviceName: "C920", durationSeconds: 0.9, rmsDb: -24, embedding: [0, 0, 1, 0])
+        let s5 = VoiceSample(deviceName: "C920", durationSeconds: 0.9, rmsDb: -24, embedding: [0, 0, 0.98, 0.2])
+        let s6 = VoiceSample(deviceName: "C920", durationSeconds: 0.9, rmsDb: -24, embedding: [0, 0, 0.98, -0.2])
+        let vp = Voiceprint(samples: [s1, s2, s3, s4, s5, s6])
+
+        let probeC920 = Voiceprint.l2Normalize([0, 0, 1, 0])
+        let simNoDev = vp.similarity(to: probeC920)
+        let simC920 = vp.similarity(to: probeC920, preferredDevice: "C920")
+        XCTAssertEqual(simNoDev.centroidScore, 0.707, accuracy: 0.02)
+        XCTAssertGreaterThan(simC920.score, 0.99)
+
+        let imposter = Voiceprint.l2Normalize([0, 1, 0, 0])
+        XCTAssertEqual(vp.similarity(to: imposter).score, 0, accuracy: 0.02)
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("vp-\(UUID().uuidString)/voiceprint.json")
+        defer { try? FileManager.default.removeItem(at: tmp.deletingLastPathComponent()) }
+        try SpeakerVerifier.saveVoiceprintToDisk(vp, url: tmp)
+        let attrs = try FileManager.default.attributesOfItem(atPath: tmp.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(perms, 0o600)
+        let reloaded = SpeakerVerifier.loadVoiceprintFromDisk(url: tmp)
+        XCTAssertEqual(reloaded, vp)
     }
 
     func testPeerElectionRules() {

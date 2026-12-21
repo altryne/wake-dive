@@ -83,7 +83,7 @@ public struct KeyCombo: Codable, Equatable {
 }
 
 public struct WakeDiveConfig: Codable, Equatable {
-    public static let currentVersion = 4
+    public static let currentVersion = 5
 
     public var configVersion: Int = WakeDiveConfig.currentVersion
     public var enabled: Bool = true
@@ -96,6 +96,12 @@ public struct WakeDiveConfig: Codable, Equatable {
     // Optional Stage-2 check using Apple's on-device SFSpeechRecognizer.
     // Only runs when Stage 1 fires (~0.000% idle CPU) to reject false wakes.
     public var verifyWithOnDeviceSpeech: Bool = true
+
+    // Optional on-device speaker verification (Voice Match).
+    // Only enforced once at least one voice sample is enrolled; runs lazily in parallel
+    // with Stage-2 speech verification (0% idle CPU).
+    public var requireVoiceMatch: Bool = true
+    public var voiceMatchThreshold: Float = 0.34
 
     // micro_frontend + 60 KB INT8 MixedNet uses ~0.054% of one core continuously,
     // so the silence gate defaults to off to guarantee zero clipping of quiet utterances.
@@ -134,6 +140,9 @@ public struct WakeDiveConfig: Codable, Equatable {
         self.bufferFrames = try c.decodeIfPresent(UInt32.self, forKey: .bufferFrames) ?? 4096
         self.cutoffOverride = try c.decodeIfPresent(Float.self, forKey: .cutoffOverride)
         self.verifyWithOnDeviceSpeech = try c.decodeIfPresent(Bool.self, forKey: .verifyWithOnDeviceSpeech) ?? true
+        self.requireVoiceMatch = try c.decodeIfPresent(Bool.self, forKey: .requireVoiceMatch) ?? true
+        let rawVoiceThr = try c.decodeIfPresent(Float.self, forKey: .voiceMatchThreshold) ?? 0.34
+        self.voiceMatchThreshold = min(0.75, max(0.15, rawVoiceThr))
         self.energyGateEnabled = try c.decodeIfPresent(Bool.self, forKey: .energyGateEnabled) ?? false
         self.energyGateFloorDb = try c.decodeIfPresent(Float.self, forKey: .energyGateFloorDb) ?? -58.0
         self.energyGateMarginDb = try c.decodeIfPresent(Float.self, forKey: .energyGateMarginDb) ?? 4.5
@@ -172,6 +181,10 @@ public struct WakeDiveConfig: Codable, Equatable {
         if savedVersion < 4 {
             self.coordinateAcrossMacs = true
             self.activeInputWindowMinutes = 30
+        }
+        if savedVersion < 5 {
+            self.requireVoiceMatch = true
+            self.voiceMatchThreshold = 0.34
         }
         self.configVersion = WakeDiveConfig.currentVersion
     }

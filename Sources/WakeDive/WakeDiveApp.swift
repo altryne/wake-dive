@@ -140,6 +140,7 @@ final class WakeDiveAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     func popoverWillShow(_ notification: Notification) {
         controller.isMeterVisible = true
         controller.refreshPermissions(reconcileIfMicChanged: true)
+        controller.refreshVoiceMatchState()
         controller.refreshDevices()
         startPermissionPollIfNeeded()
     }

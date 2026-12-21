@@ -165,11 +165,17 @@ public enum SkydiveTrigger {
                         return .triggeredVoiceToggledConfirmed
                     }
                 }
-                // Still not listening — try cycling the hotkey cleanly (close -> reopen fresh)
+                // Still not listening — re-check AX voice UI before cycling the hotkey so we never
+                // dismiss an already-connecting voice overlay.
+                if let reason = await waitForVoiceActive(pid: app.processIdentifier, timeoutSeconds: 0.1) {
+                    WakeDiveLog.write("Skydive voice active before hotkey cycle (\(reason))")
+                    return .triggeredVoiceConfirmed
+                }
                 WakeDiveLog.write("Visible Skydive did not enter voice mode; cycling open shortcut \(config.openSkydiveShortcut.displayString)")
                 await postKeyComboGlobally(config.openSkydiveShortcut)
                 try? await Task.sleep(nanoseconds: 350_000_000)
-                if CoreAudioMonitor.isSkydiveListening() {
+                if let reason = await waitForVoiceActive(pid: app.processIdentifier, timeoutSeconds: 0.15) {
+                    WakeDiveLog.write("Skydive voice confirmed after open shortcut (\(reason))")
                     return .triggeredVoiceConfirmed
                 }
                 if visibleWindows(pid: app.processIdentifier).isEmpty {
@@ -218,20 +224,14 @@ public enum SkydiveTrigger {
         let currentInput = readLauncherInput() ?? launcherInput
         let initialWait = (currentInput == "typing") ? 0.45 : max(2.2, config.voiceVerifyTimeoutSeconds)
         if currentInput != "typing" {
-            // Fast path: check early for mic or active voice-input UI (e.g. when macOS routes
-            // capture via replayd/ScreenCaptureKit instead of com.openai.sky.dive).
-            if await waitForSkydiveMic(timeoutSeconds: 0.9) {
+            // Poll both CoreAudio mic (when skydive.nativeMic=1) and AX voice UI (when Skydive
+            // routes audio via ScreenCaptureKit/replayd with nativeMic=0).
+            if let reason = await waitForVoiceActive(pid: pid, timeoutSeconds: initialWait) {
+                WakeDiveLog.write("Skydive voice confirmed active (\(reason))")
                 return .triggeredVoiceConfirmed
             }
-            let buttons = inspectAXButtons(pid: pid)
-            if Self.isVoiceUIAlreadyActive(buttonSummaries: buttons.map(\.summary)) {
-                WakeDiveLog.write("Skydive voice UI already active (AX buttons confirm voice input)")
-                return .triggeredVoiceConfirmed
-            }
-            if await waitForSkydiveMic(timeoutSeconds: max(0.3, initialWait - 0.9)) {
-                return .triggeredVoiceConfirmed
-            }
-        } else if await waitForSkydiveMic(timeoutSeconds: initialWait) {
+        } else if let reason = await waitForVoiceActive(pid: pid, timeoutSeconds: initialWait) {
+            WakeDiveLog.write("Skydive voice confirmed active (\(reason))")
             return .triggeredVoiceConfirmed
         }
 
@@ -263,36 +263,64 @@ public enum SkydiveTrigger {
 
         if let pressedLabel = tryPressVoiceButtonAX(buttons: buttons) {
             WakeDiveLog.write("Pressed Skydive AX voice button: \(pressedLabel)")
-            if await waitForSkydiveMic(timeoutSeconds: 1.0) {
+            // Poll continuously for BOTH mic and AX voice UI (e.g. "Expand voice input" /
+            // "Cancel voice connection"), since skydive.nativeMic=0 routes audio via replayd
+            // and never appears under com.openai.sky.dive in CoreAudio.
+            if let reason = await waitForVoiceActive(pid: pid, timeoutSeconds: 2.2) {
+                WakeDiveLog.write("Skydive voice confirmed after pressing \(pressedLabel) (\(reason))")
                 return true
             }
-            let afterButtons = inspectAXButtons(pid: pid)
-            if Self.isVoiceUIAlreadyActive(buttonSummaries: afterButtons.map(\.summary)) {
-                WakeDiveLog.write("Skydive voice UI confirmed active after pressing \(pressedLabel)")
-                return true
+            // If the dormant voice button is still present and Skydive wasn't frontmost,
+            // briefly activate Skydive and press once more (some SwiftUI pills ignore unfocused AXPress).
+            let midButtons = inspectAXButtons(pid: pid)
+            if !midButtons.isEmpty {
+                WakeDiveLog.write("Skydive AX buttons after press: \(midButtons.map(\.summary).prefix(16).joined(separator: "; "))")
             }
-            if await waitForSkydiveMic(timeoutSeconds: max(0.8, config.voiceVerifyTimeoutSeconds - 1.0)) {
-                return true
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid,
+               Self.hasDormantVoicePrompt(buttonSummaries: midButtons.map(\.summary)) {
+                await MainActor.run { _ = app.activate() }
+                _ = await waitUntil(timeoutSeconds: 0.25) {
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                }
+                if let retryLabel = tryPressVoiceButtonAX(buttons: midButtons) {
+                    WakeDiveLog.write("Retried AX voice button after activating Skydive: \(retryLabel)")
+                    if let reason = await waitForVoiceActive(pid: pid, timeoutSeconds: 2.2) {
+                        WakeDiveLog.write("Skydive voice confirmed after activated retry (\(reason))")
+                        return true
+                    }
+                }
             }
         }
 
-        // Re-check Skydive is still visible before sending PID-targeted shortcut.
+        // Re-check Skydive is still visible and NOT already in voice mode before sending ⌘D
+        // (sending ⌘D while voice is already connecting/active flips launcherInput to voiceWithEditor).
         guard !visibleWindows(pid: pid).isEmpty else { return false }
+        let preToggleButtons = inspectAXButtons(pid: pid)
+        if Self.isVoiceUIAlreadyActive(buttonSummaries: preToggleButtons.map(\.summary)) || CoreAudioMonitor.isSkydiveListening() {
+            WakeDiveLog.write("Skydive voice became active before ⌘D fallback; skipping shortcut")
+            return true
+        }
 
         // Briefly activate Skydive so its key-window responder handles the PID-targeted shortcut,
         // while still posting ONLY to `pid` (cannot trigger browser ⌘D bookmark!).
         let frontBefore = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
-        await MainActor.run {
-            _ = app.activate()
-        }
-        _ = await waitUntil(timeoutSeconds: 0.30) {
-            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            await MainActor.run {
+                _ = app.activate()
+            }
+            _ = await waitUntil(timeoutSeconds: 0.30) {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            }
         }
         let frontNow = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
         WakeDiveLog.write("Sending PID-targeted \(config.voiceToggleShortcut.displayString) to Skydive pid=\(pid) (front \(frontBefore) -> \(frontNow))")
         await postKeyCombo(config.voiceToggleShortcut, toPID: pid)
 
-        return await waitForSkydiveMic(timeoutSeconds: max(1.8, config.voiceVerifyTimeoutSeconds))
+        if let reason = await waitForVoiceActive(pid: pid, timeoutSeconds: max(2.2, config.voiceVerifyTimeoutSeconds)) {
+            WakeDiveLog.write("Skydive voice confirmed after \(config.voiceToggleShortcut.displayString) (\(reason))")
+            return true
+        }
+        return false
     }
 
     // MARK: - Accessibility inspection (Skydive voice button)
@@ -336,19 +364,38 @@ public enum SkydiveTrigger {
         return results
     }
 
-    /// Returns true when Skydive's overlay is already showing its active voice input bar
-    /// (e.g. "Expand voice input" without a dormant "Speak to Skydive" button).
-    public static func isVoiceUIAlreadyActive(buttonSummaries: [String]) -> Bool {
+    /// Returns true when Skydive's overlay shows a dormant or muted voice action
+    /// (e.g. the disconnected "Control computer" pill with "Speak to Skydive" or "Unmute microphone").
+    public static func hasDormantVoicePrompt(buttonSummaries: [String]) -> Bool {
         let lowers = buttonSummaries.map { $0.lowercased() }
-        let hasSpeakPrompt = lowers.contains { $0.contains("speak to skydive") || $0.contains("start listening") || $0.contains("unmute") }
-        if hasSpeakPrompt { return false }
-        return lowers.contains { $0.contains("expand voice input") || $0.contains("collapse voice input") }
+        return lowers.contains {
+            $0.contains("speak to skydive") ||
+            $0.contains("start listening") ||
+            $0.contains("unmute microphone") ||
+            $0.contains("voice paused") ||
+            ($0.contains("unmute") && !$0.contains("remote playback"))
+        }
+    }
+
+    /// Returns true when Skydive's overlay is already showing its active or connecting voice bar
+    /// without a dormant "Speak to Skydive" / "Unmute microphone" button.
+    public static func isVoiceUIAlreadyActive(buttonSummaries: [String]) -> Bool {
+        if hasDormantVoicePrompt(buttonSummaries: buttonSummaries) { return false }
+        let lowers = buttonSummaries.map { $0.lowercased() }
+        return lowers.contains {
+            let s = $0.replacingOccurrences(of: "unmute", with: "enableaudio")
+            return s.contains("expand voice input") ||
+                s.contains("collapse voice input") ||
+                s.contains("cancel voice connection") ||
+                s.contains("starting voice") ||
+                s.contains("mute microphone")
+        }
     }
 
     private static func tryPressVoiceButtonAX(buttons: [(element: AXUIElement, summary: String)]) -> String? {
-        let preferred = ["speak to skydive", "start listening", "unmute"]
+        let preferred = ["speak to skydive", "unmute microphone", "start listening", "unmute"]
         let positive = ["voice", "microphone", "speak", "talk", "dictat"]
-        let negative = ["mute", "stop", "close", "dismiss", "cancel", "end", "typing", "type", "keyboard", "settings", "prefer", "more", "menu", "share", "screen", "expand", "collapse", "shrink", "minimize"]
+        let negative = ["remote playback", "mute", "stop", "close", "dismiss", "cancel", "end", "typing", "type", "keyboard", "settings", "prefer", "more", "menu", "share", "screen", "expand", "collapse", "shrink", "minimize"]
 
         func isEligible(_ el: AXUIElement, _ summary: String) -> Bool {
             let lower = summary.lowercased()
@@ -393,7 +440,8 @@ public enum SkydiveTrigger {
         let activeMic = CoreAudioMonitor.snapshotActiveInputProcesses(excludingPID: getpid()).map { "\($0.bundleID)(\($0.pid))" }.sorted().joined(separator: ", ")
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
         let input = readLauncherInput() ?? "unknown"
-        WakeDiveLog.write("Unconfirmed voice state: launcherInput=\(input) front=\(front) windows=[\(wins)] activeMic=[\(activeMic)]")
+        let btns = inspectAXButtons(pid: pid, maxDepth: 12, maxNodes: 300).map(\.summary).prefix(16).joined(separator: "; ")
+        WakeDiveLog.write("Unconfirmed voice state: launcherInput=\(input) front=\(front) windows=[\(wins)] activeMic=[\(activeMic)] axButtons=[\(btns)]")
     }
 
     // MARK: - Helpers
@@ -422,10 +470,23 @@ public enum SkydiveTrigger {
         }
     }
 
-    private static func waitForSkydiveMic(timeoutSeconds: Double) async -> Bool {
-        await waitUntil(timeoutSeconds: timeoutSeconds) {
-            CoreAudioMonitor.isSkydiveListening()
+    private static func waitForVoiceActive(pid: pid_t, timeoutSeconds: Double) async -> String? {
+        let stepNs: UInt64 = 150_000_000
+        let totalNs = UInt64(max(0.1, timeoutSeconds) * 1_000_000_000)
+        var elapsed: UInt64 = 0
+        while elapsed <= totalNs {
+            if CoreAudioMonitor.isSkydiveListening() {
+                return "CoreAudio mic active"
+            }
+            let buttons = inspectAXButtons(pid: pid)
+            if Self.isVoiceUIAlreadyActive(buttonSummaries: buttons.map(\.summary)) {
+                return "AX voice UI: \(buttons.map(\.summary).prefix(6).joined(separator: "; "))"
+            }
+            if elapsed >= totalNs { break }
+            try? await Task.sleep(nanoseconds: stepNs)
+            elapsed += stepNs
         }
+        return nil
     }
 
     private static func waitUntil(timeoutSeconds: Double, condition: () -> Bool) async -> Bool {

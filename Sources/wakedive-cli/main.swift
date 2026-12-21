@@ -47,6 +47,10 @@ func usage() {
       wakedive-cli trigger-status
       wakedive-cli inspect-skydive
       wakedive-cli probe-peers
+      wakedive-cli voice-fetch
+      wakedive-cli voice-embed [--speaker-model <path>] [--no-trim] <wav>
+      wakedive-cli voice-compare [--speaker-model <path>] [--threshold <float>] <enroll.wav> ... -- <test.wav> ...
+      wakedive-cli fbank-dump <wav> <out.f32>
     """
     FileHandle.standardError.write(Data(text.utf8))
 }
@@ -127,6 +131,105 @@ do {
             sem.signal()
         }
         sem.wait()
+
+    case "voice-fetch":
+        let verifier = SpeakerVerifier()
+        let sem = DispatchSemaphore(value: 0)
+        var exitCode: Int32 = 0
+        Task {
+            do {
+                let url = try await verifier.downloadAndInstallModel { frac, msg in
+                    fputs(String(format: "\r[%3d%%] %-40s", Int(frac * 100), (msg as NSString).utf8String!), stderr)
+                }
+                fputs("\n", stderr)
+                print("Installed Voice Match model: \(url.path)")
+            } catch {
+                fputs("\nError: \(error.localizedDescription)\n", stderr)
+                exitCode = 1
+            }
+            sem.signal()
+        }
+        sem.wait()
+        if exitCode != 0 { exit(exitCode) }
+
+    case "voice-embed":
+        let spkURL = flagValue("--speaker-model").map { URL(fileURLWithPath: $0) }
+        let noTrim = hasFlag("--no-trim")
+        let files = positionalArgs(skipFlags: ["--speaker-model"], boolFlags: ["--no-trim"])
+        guard let path = files.first else { usage(); exit(2) }
+        let pcm = try loadWAVAsPCM16_16k(url: URL(fileURLWithPath: path))
+        let verifier = SpeakerVerifier(modelURL: spkURL)
+        let sem = DispatchSemaphore(value: 0)
+        var errOut: Error?
+        Task {
+            do {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let res = try await verifier.embed(pcm16: pcm, trim: !noTrim)
+                let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                let head = res.embedding.prefix(6).map { String(format: "%.5f", $0) }.joined(separator: ", ")
+                print(String(format: "dim=%d voiced=%d (%.2fs) rms=%.1f dBFS time=%.1f ms emb0=[%@]",
+                             res.embedding.count, res.voicedSamples, Double(res.voicedSamples) / 16000.0,
+                             res.rmsDb, ms, head))
+                if let outPath = files.dropFirst().first {
+                    let data = res.embedding.withUnsafeBufferPointer { Data(buffer: $0) }
+                    try data.write(to: URL(fileURLWithPath: outPath))
+                }
+            } catch {
+                errOut = error
+            }
+            sem.signal()
+        }
+        sem.wait()
+        if let errOut { throw errOut }
+
+    case "voice-compare":
+        let spkURL = flagValue("--speaker-model").map { URL(fileURLWithPath: $0) }
+        let thr = flagValue("--threshold").flatMap(Float.init) ?? SpeakerVerifier.defaultThreshold
+        let rest = positionalArgs(skipFlags: ["--speaker-model", "--threshold"], boolFlags: [])
+        guard let sep = rest.firstIndex(of: "--"), sep > 0, sep + 1 < rest.count else {
+            fputs("Usage: wakedive-cli voice-compare <enroll1.wav> ... -- <test1.wav> ...\n", stderr)
+            exit(2)
+        }
+        let enrollPaths = Array(rest[..<sep])
+        let testPaths = Array(rest[(sep + 1)...])
+        let verifier = SpeakerVerifier(modelURL: spkURL)
+        let sem = DispatchSemaphore(value: 0)
+        var errOut: Error?
+        Task {
+            do {
+                var samples: [VoiceSample] = []
+                for p in enrollPaths {
+                    let pcm = try loadWAVAsPCM16_16k(url: URL(fileURLWithPath: p))
+                    let r = try await verifier.embed(pcm16: pcm, trim: true)
+                    samples.append(VoiceSample(deviceName: "cli", durationSeconds: Double(r.voicedSamples) / 16000.0, rmsDb: r.rmsDb, embedding: r.embedding))
+                }
+                let vp = Voiceprint(samples: samples)
+                print(String(format: "Enrolled %d clip(s) | threshold=%.2f", samples.count, thr))
+                for p in testPaths {
+                    let pcm = try loadWAVAsPCM16_16k(url: URL(fileURLWithPath: p))
+                    let t0 = CFAbsoluteTimeGetCurrent()
+                    let r = try await verifier.embed(pcm16: pcm, trim: true)
+                    let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                    let sim = vp.similarity(to: r.embedding)
+                    print(String(format: "%@ | sim=%.3f (max=%.3f) | %.1f ms | %@",
+                                 sim.score >= thr ? "PASS" : "FAIL", sim.score, sim.maxSampleScore, ms, (p as NSString).lastPathComponent))
+                }
+            } catch {
+                errOut = error
+            }
+            sem.signal()
+        }
+        sem.wait()
+        if let errOut { throw errOut }
+
+    case "fbank-dump":
+        let files = positionalArgs(skipFlags: [], boolFlags: [])
+        guard files.count == 2 else { usage(); exit(2) }
+        let pcm = try loadWAVAsPCM16_16k(url: URL(fileURLWithPath: files[0]))
+        let fb = KaldiFbank.extract(pcm16: pcm, applyCMN: true)
+        let data = fb.data.withUnsafeBufferPointer { Data(buffer: $0) }
+        try data.write(to: URL(fileURLWithPath: files[1]))
+        print("frames=\(fb.frames) bins=\(KaldiFbank.numBins) bytes=\(data.count)")
 
     case "inspect-skydive":
         print("Accessibility trusted:", SkydiveTrigger.isAccessibilityTrusted(prompt: false))

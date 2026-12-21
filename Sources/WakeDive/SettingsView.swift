@@ -17,6 +17,7 @@ struct SettingsView: View {
             quickActions
             Divider()
             sensitivityControl
+            voiceMatchControl
             microphoneControl
             triggerControl
             DisclosureGroup("Power & Advanced", isExpanded: $showAdvanced) {
@@ -123,6 +124,15 @@ struct SettingsView: View {
             }
             .padding(8)
             .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+        } else if settings.config.verifyWithOnDeviceSpeech && controller.hasSpeechPermission,
+                  let reason = controller.stage2UnavailableReason {
+            HStack(spacing: 6) {
+                Image(systemName: "info.circle.fill").foregroundStyle(.orange)
+                Text("Speech double-check off (\(reason)). Using \(String(format: "%.2f", controller.modelDefaultCutoff)) cutoff.")
+                    .font(.caption)
+            }
+            .padding(8)
+            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
         }
     }
 
@@ -176,6 +186,33 @@ struct SettingsView: View {
                 Text("More sensitive").font(.caption2).foregroundStyle(.tertiary)
                 Spacer()
                 Text("Fewer false wakes").font(.caption2).foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private var voiceMatchControl: some View {
+        HStack(spacing: 8) {
+            if controller.voiceSampleCount > 0 {
+                Toggle("Voice Match", isOn: $settings.config.requireVoiceMatch)
+                    .font(.subheadline)
+                    .controlSize(.small)
+                Spacer()
+                Text("\(controller.voiceSampleCount) samples")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Button("Manage…") { controller.openVoiceEnrollment() }
+                    .controlSize(.small)
+            } else {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Voice Match")
+                        .font(.subheadline)
+                    Text("Only let your voice wake Skydive")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Set up…") { controller.openVoiceEnrollment() }
+                    .controlSize(.small)
             }
         }
     }

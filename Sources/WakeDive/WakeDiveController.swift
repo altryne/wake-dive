@@ -67,6 +67,9 @@ public final class WakeDiveController: ObservableObject {
     @Published public private(set) var hasAccessibilityPermission: Bool = false
     @Published public private(set) var hasSpeechPermission: Bool = false
     @Published public private(set) var supportsOnDeviceSpeech: Bool = false
+    @Published public private(set) var stage2UnavailableReason: String? = nil
+    @Published public private(set) var isVoiceModelInstalled: Bool = false
+    @Published public private(set) var voiceSampleCount: Int = 0
     @Published public private(set) var availableDevices: [AudioInputDevice] = []
     @Published public private(set) var modelSummary: String = "No model loaded"
     @Published public private(set) var modelDefaultCutoff: Float = 0.85
@@ -91,6 +94,7 @@ public final class WakeDiveController: ObservableObject {
     private let peerCoordinator = PeerCoordinator()
     private let gate = EnergyGate()
     private let speechVerifier = SpeechVerifier()
+    public let speakerVerifier = SpeakerVerifier()
     private var engine: MicroWakeWordEngine?
     private var loadedModelPath: String?
     private var targetWakePhrase: String = "Hey Skydive"
@@ -108,6 +112,7 @@ public final class WakeDiveController: ObservableObject {
     private var allOtherActiveApps: Set<AudioInputProcess> = []
     private var otherActiveApps: Set<AudioInputProcess> = []
     private var isSleeping = false
+    private var isEnrollmentMode = false
     private var isTriggerInFlight = false
     private var isVerifyingInFlight = false {
         didSet {
@@ -120,9 +125,21 @@ public final class WakeDiveController: ObservableObject {
     private var _peerVerifying = false
     private var _peerLastPeakDb: Float = -90
     private var _stage2Ready = false
+    private var _voiceMatchActive = false
+    private let enrollmentLock = NSLock()
+    private var _enrollmentHandler: ((UnsafeBufferPointer<Int16>, Float) -> Void)?
 
     public var isStage2Active: Bool {
-        settings.config.verifyWithOnDeviceSpeech && hasSpeechPermission && supportsOnDeviceSpeech
+        settings.config.verifyWithOnDeviceSpeech && hasSpeechPermission && supportsOnDeviceSpeech && stage2UnavailableReason == nil
+    }
+
+    public var isVoiceMatchEnforced: Bool {
+        settings.config.requireVoiceMatch && voiceSampleCount > 0 && isVoiceModelInstalled
+    }
+
+    public var activeInputDeviceName: String? {
+        if case .listening(let dev, _) = state { return dev }
+        return capture.currentStats() != nil ? availableDevices.first(where: { $0.isDefault })?.name : availableDevices.first?.name
     }
 
     public var effectiveDefaultCutoff: Float {
@@ -149,6 +166,7 @@ public final class WakeDiveController: ObservableObject {
 
     public func start() {
         refreshPermissions()
+        refreshVoiceMatchState()
         refreshDevices()
         loadEngineIfNeeded()
 
@@ -178,13 +196,14 @@ public final class WakeDiveController: ObservableObject {
             let verifying = self._peerVerifying
             let peak = self._peerLastPeakDb
             self.peerFlagLock.unlock()
+            let canTrigger = self.canTriggerOnThisMac()
             return LocalPeerStatus(
                 idleSeconds: SystemIdle.secondsSinceLastInput() ?? 999_999,
                 peakRmsDb: peak,
-                displayAvailable: DisplayMonitor.snapshot().isDisplayAvailable,
+                displayAvailable: canTrigger && DisplayMonitor.snapshot().isDisplayAvailable,
                 skydiveListening: CoreAudioMonitor.isSkydiveListening(),
                 recentlyClaimed: false, // PeerCoordinator tracks its own lastClaimSentAt on-queue
-                currentlyVerifying: verifying
+                currentlyVerifying: canTrigger && verifying
             )
         }
         if settings.config.coordinateAcrossMacs {
@@ -227,17 +246,79 @@ public final class WakeDiveController: ObservableObject {
         let newAX = SkydiveTrigger.isAccessibilityTrusted(prompt: false)
         if newAX != hasAccessibilityPermission { hasAccessibilityPermission = newAX }
         let newSpeech = SpeechVerifier.isAuthorized
-        if newSpeech != hasSpeechPermission { hasSpeechPermission = newSpeech }
+        if newSpeech != hasSpeechPermission {
+            hasSpeechPermission = newSpeech
+            if newSpeech { stage2UnavailableReason = nil }
+        }
         if !supportsOnDeviceSpeech || !newSpeech {
             let sup = SpeechVerifier.supportsOnDevice
             if sup != supportsOnDeviceSpeech { supportsOnDeviceSpeech = sup }
         }
-        peerFlagLock.lock()
-        _stage2Ready = hasSpeechPermission && supportsOnDeviceSpeech
-        peerFlagLock.unlock()
+        syncHotVerificationFlags()
         if reconcileIfMicChanged && micChanged {
             reconcile()
         }
+    }
+
+    public func refreshVoiceMatchState() {
+        let installed = speakerVerifier.isModelInstalled
+        if installed != isVoiceModelInstalled { isVoiceModelInstalled = installed }
+        let count = speakerVerifier.sampleCount
+        if count != voiceSampleCount { voiceSampleCount = count }
+        syncHotVerificationFlags()
+    }
+
+    private func syncHotVerificationFlags() {
+        let s2 = hasSpeechPermission && supportsOnDeviceSpeech && stage2UnavailableReason == nil
+        let vm = settings.config.requireVoiceMatch && voiceSampleCount > 0 && isVoiceModelInstalled
+        peerFlagLock.lock()
+        _stage2Ready = s2
+        _voiceMatchActive = vm
+        peerFlagLock.unlock()
+    }
+
+    private func canTriggerOnThisMac() -> Bool {
+        configLock.lock()
+        let mode = hotConfig.triggerMode
+        configLock.unlock()
+        if mode == .skydiveShortcut {
+            return SkydiveTrigger.isAccessibilityTrusted(prompt: false)
+        }
+        return true
+    }
+
+    @MainActor
+    public func openVoiceEnrollment() {
+        refreshPermissions()
+        refreshVoiceMatchState()
+        VoiceEnrollmentWindowController.shared.show(controller: self, settings: settings)
+    }
+
+    public func setEnrollmentMode(
+        _ active: Bool,
+        handler: ((UnsafeBufferPointer<Int16>, Float) -> Void)?
+    ) {
+        enrollmentLock.lock()
+        _enrollmentHandler = active ? handler : nil
+        enrollmentLock.unlock()
+        isEnrollmentMode = active
+        if active {
+            pendingResumeWork?.cancel()
+        } else {
+            capture.processingQueue.async { [weak self] in
+                self?.engine?.reset()
+                self?.gate.reset()
+                self?.historyWriteIdx = 0
+                self?.historyCount = 0
+            }
+        }
+        reconcile()
+    }
+
+    public func clearVoiceprint() {
+        speakerVerifier.clearVoiceprint()
+        refreshVoiceMatchState()
+        WakeDiveLog.write("Cleared enrolled Voice Match voiceprint")
     }
 
     public func requestMicrophonePermission() {
@@ -302,7 +383,7 @@ public final class WakeDiveController: ObservableObject {
     }
 
     public func triggerManually() {
-        if settings.config.coordinateAcrossMacs {
+        if settings.config.coordinateAcrossMacs && canTriggerOnThisMac() {
             let idle = SystemIdle.secondsSinceLastInput() ?? 0
             peerCoordinator.broadcastClaim(idleSeconds: idle, peakRmsDb: 0)
         }
@@ -327,6 +408,11 @@ public final class WakeDiveController: ObservableObject {
         let oldCfg = hotConfig
         hotConfig = newCfg
         configLock.unlock()
+
+        if oldCfg.verifyWithOnDeviceSpeech != newCfg.verifyWithOnDeviceSpeech, newCfg.verifyWithOnDeviceSpeech {
+            stage2UnavailableReason = nil
+        }
+        syncHotVerificationFlags()
 
         if oldCfg.customModelJSONPath != newCfg.customModelJSONPath {
             loadedModelPath = nil
@@ -447,7 +533,7 @@ public final class WakeDiveController: ObservableObject {
 
     public func reconcile() {
         let cfg = settings.config
-        if !cfg.enabled {
+        if !isEnrollmentMode && !cfg.enabled {
             capture.stop()
             state = .pausedByUser
             return
@@ -457,7 +543,7 @@ public final class WakeDiveController: ObservableObject {
             state = .pausedForSleep
             return
         }
-        if cfg.pauseWhenDisplayOff, let reason = displayMonitor.refresh(forceEmit: false).pauseReason {
+        if !isEnrollmentMode && cfg.pauseWhenDisplayOff, let reason = displayMonitor.refresh(forceEmit: false).pauseReason {
             capture.stop()
             switch reason {
             case .displayOff: state = .pausedForDisplayOff
@@ -469,12 +555,12 @@ public final class WakeDiveController: ObservableObject {
         if isTriggerInFlight {
             return
         }
-        if cfg.pauseDuringSkydive && skydiveActive {
+        if !isEnrollmentMode && cfg.pauseDuringSkydive && skydiveActive {
             capture.stop()
             state = .pausedForSkydive
             return
         }
-        if cfg.pauseDuringOtherMicApps, let first = otherActiveApps.sorted(by: { $0.bundleID < $1.bundleID }).first {
+        if !isEnrollmentMode && cfg.pauseDuringOtherMicApps, let first = otherActiveApps.sorted(by: { $0.bundleID < $1.bundleID }).first {
             capture.stop()
             let short = first.bundleID.split(separator: ".").last.map(String.init) ?? first.bundleID
             state = .pausedForOtherApp(name: short, bundleID: first.bundleID)
@@ -557,6 +643,15 @@ public final class WakeDiveController: ObservableObject {
     }
 
     private func processAudioOnWorkerQueue(_ samples: UnsafeBufferPointer<Int16>) {
+        enrollmentLock.lock()
+        let enrollHandler = _enrollmentHandler
+        enrollmentLock.unlock()
+        if let enrollHandler {
+            let db = Self.computeRmsDb(samples)
+            enrollHandler(samples, db)
+            return
+        }
+
         guard let engine else { return }
 
         configLock.lock()
@@ -565,6 +660,7 @@ public final class WakeDiveController: ObservableObject {
 
         peerFlagLock.lock()
         let stage2Ready = cfg.verifyWithOnDeviceSpeech && _stage2Ready
+        let voiceMatchActive = cfg.requireVoiceMatch && _voiceMatchActive
         peerFlagLock.unlock()
 
         let effectiveCutoff: Float? = cfg.cutoffOverride ?? (stage2Ready ? min(engine.defaultCutoff, 0.90) : nil)
@@ -613,7 +709,8 @@ public final class WakeDiveController: ObservableObject {
             }
         }
 
-        if cfg.verifyWithOnDeviceSpeech || cfg.energyGateEnabled {
+        let keepHistory = cfg.verifyWithOnDeviceSpeech || cfg.energyGateEnabled || voiceMatchActive
+        if keepHistory {
             appendHistoryOnWorkerQueue(samples)
         }
 
@@ -641,7 +738,7 @@ public final class WakeDiveController: ObservableObject {
         if triggered {
             engine.reset(keepFrontendWarm: true)
             let shouldVerify = cfg.verifyWithOnDeviceSpeech
-            let chunkDb = (cfg.verifyWithOnDeviceSpeech || cfg.energyGateEnabled) ? Self.computePeakRmsDb(history: snapshotHistoryOnWorkerQueue(maxSamples: 19_200)) : Self.computeRmsDb(samples)
+            let chunkDb = keepHistory ? Self.computePeakRmsDb(history: snapshotHistoryOnWorkerQueue(maxSamples: 19_200)) : Self.computeRmsDb(samples)
             DispatchQueue.main.async { [weak self] in
                 guard let self, Date() >= self.cooldownUntil, !self.isTriggerInFlight, !self.isVerifyingInFlight else { return }
                 self.handleStage1Detection(probability: maxProb, shouldVerify: shouldVerify, peakRmsDb: chunkDb)
@@ -720,6 +817,16 @@ public final class WakeDiveController: ObservableObject {
             reconcile()
             return
         }
+        // Never broadcast ARMED/CLAIM over LAN if this Mac lacks Accessibility permission
+        // to act on the wake (otherwise an un-approved Mac can suppress an approved peer).
+        if settings.config.triggerMode == .skydiveShortcut && !SkydiveTrigger.isAccessibilityTrusted(prompt: false) {
+            hasAccessibilityPermission = false
+            cooldownUntil = Date().addingTimeInterval(2.0)
+            lastOutcome = "Grant Accessibility permission in System Settings"
+            WakeDiveLog.write("Stage 1 hit skipped: Accessibility permission not granted (not claiming on LAN)")
+            return
+        }
+
         peerFlagLock.lock()
         _peerLastPeakDb = peakRmsDb
         peerFlagLock.unlock()
@@ -733,12 +840,20 @@ public final class WakeDiveController: ObservableObject {
         }
 
         let scoreStr = String(format: "%.3f", probability)
-        if shouldVerify && SpeechVerifier.isAuthorized && SpeechVerifier.supportsOnDevice {
+        let runSpeech = shouldVerify && SpeechVerifier.isAuthorized && SpeechVerifier.supportsOnDevice && stage2UnavailableReason == nil
+        let runVoice = settings.config.requireVoiceMatch && speakerVerifier.isEnrolled && speakerVerifier.isModelInstalled
+
+        if runSpeech || runVoice {
             isVerifyingInFlight = true
             let phrase = targetWakePhrase
-            let verifier = speechVerifier
+            let speech = speechVerifier
+            let speaker = speakerVerifier
+            let voiceThreshold = settings.config.voiceMatchThreshold
+            let deviceName = activeInputDeviceName
             let cap = capture
-            WakeDiveLog.write("Stage 1 hit (score=\(scoreStr), peak=\(String(format: "%.1f", peakRmsDb)) dBFS); capturing tail for Stage-2 check")
+            let checksDesc = [runSpeech ? "speech" : nil, runVoice ? "voice" : nil].compactMap { $0 }.joined(separator: "+")
+            WakeDiveLog.write("Stage 1 hit (score=\(scoreStr), peak=\(String(format: "%.1f", peakRmsDb)) dBFS); capturing tail for \(checksDesc)")
+
             // Collect 120 ms of trailing audio so the end of "skydive" is inside the buffer.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
                 guard let self else { return }
@@ -746,12 +861,31 @@ public final class WakeDiveController: ObservableObject {
                 cap.processingQueue.sync {
                     snapshot = self.snapshotHistoryOnWorkerQueue(maxSamples: 25_600)
                 }
+                let captured = snapshot
                 Task { [weak self] in
-                    let t0 = CFAbsoluteTimeGetCurrent()
-                    let result = await verifier.verify(pcm16: snapshot, targetPhrase: phrase, timeoutSeconds: 1.4)
-                    let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+                    async let speechFuture: (SpeechVerificationResult, Int)? = {
+                        guard runSpeech else { return nil }
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        let r = await speech.verify(pcm16: captured, targetPhrase: phrase, timeoutSeconds: 1.4)
+                        return (r, Int((CFAbsoluteTimeGetCurrent() - t0) * 1000))
+                    }()
+                    async let voiceFuture: SpeakerVerificationResult? = {
+                        guard runVoice else { return nil }
+                        return await speaker.verify(pcm16: captured, threshold: voiceThreshold, preferredDevice: deviceName)
+                    }()
+
+                    let speechOut = await speechFuture
+                    let voiceOut = await voiceFuture
+
                     await MainActor.run {
                         guard let self else { return }
+                        func reject(_ outcome: String, cooldown: Double = 0.8) {
+                            self.isVerifyingInFlight = false
+                            if coordinate { self.peerCoordinator.broadcastCancel() }
+                            self.cooldownUntil = Date().addingTimeInterval(cooldown)
+                            self.lastOutcome = outcome
+                        }
+
                         guard self.settings.config.enabled, !self.isSleeping, !self.skydiveActive else {
                             self.isVerifyingInFlight = false
                             if coordinate { self.peerCoordinator.broadcastCancel() }
@@ -763,32 +897,59 @@ public final class WakeDiveController: ObservableObject {
                             self.reconcile()
                             return
                         }
-                        switch result {
-                        case .accepted(let transcript):
-                            WakeDiveLog.write("Stage 2 ACCEPTED in \(ms) ms (score=\(scoreStr), transcript=\"\(transcript)\")")
-                            self.coordinateAndTrigger(
-                                reason: "wake word \(scoreStr) verified \"\(transcript)\"",
-                                peakRmsDb: peakRmsDb
-                            )
-                        case .rejected(let transcript):
-                            self.isVerifyingInFlight = false
-                            if coordinate { self.peerCoordinator.broadcastCancel() }
-                            WakeDiveLog.write("Stage 2 REJECTED in \(ms) ms (score=\(scoreStr), transcript=\"\(transcript)\")")
-                            self.cooldownUntil = Date().addingTimeInterval(0.8)
-                            self.lastOutcome = transcript.isEmpty ? "Ignored (no speech)" : "Ignored: \"\(transcript)\""
-                        case .timedOut:
-                            self.isVerifyingInFlight = false
-                            if coordinate { self.peerCoordinator.broadcastCancel() }
-                            WakeDiveLog.write("Stage 2 TIMED OUT in \(ms) ms (score=\(scoreStr)); ignoring")
-                            self.cooldownUntil = Date().addingTimeInterval(0.8)
-                            self.lastOutcome = "Ignored (verify timeout)"
-                        case .unavailable(let reason):
-                            WakeDiveLog.write("Stage 2 unavailable (\(reason)); falling back to Stage 1 (score=\(scoreStr))")
-                            self.coordinateAndTrigger(
-                                reason: "wake word \(scoreStr) (stage 2 unavailable)",
-                                peakRmsDb: peakRmsDb
-                            )
+
+                        var reasonParts: [String] = ["wake word \(scoreStr)"]
+
+                        if let (result, ms) = speechOut {
+                            switch result {
+                            case .accepted(let transcript):
+                                WakeDiveLog.write("Stage 2 speech ACCEPTED in \(ms) ms (score=\(scoreStr), transcript=\"\(transcript)\")")
+                                reasonParts.append("verified \"\(transcript)\"")
+                            case .rejected(let transcript):
+                                WakeDiveLog.write("Stage 2 speech REJECTED in \(ms) ms (score=\(scoreStr), transcript=\"\(transcript)\")")
+                                reject(transcript.isEmpty ? "Ignored (no speech)" : "Ignored: \"\(transcript)\"")
+                                return
+                            case .timedOut:
+                                WakeDiveLog.write("Stage 2 speech TIMED OUT in \(ms) ms (score=\(scoreStr)); ignoring")
+                                reject("Ignored (verify timeout)")
+                                return
+                            case .unavailable(let reason):
+                                self.stage2UnavailableReason = reason
+                                self.syncHotVerificationFlags()
+                                let fallbackCutoff = self.settings.config.cutoffOverride ?? self.modelDefaultCutoff
+                                if probability < fallbackCutoff {
+                                    WakeDiveLog.write("Stage 2 speech unavailable (\(reason)); score=\(scoreStr) below standalone cutoff \(String(format: "%.2f", fallbackCutoff)), ignoring")
+                                    reject("Ignored (below \(String(format: "%.2f", fallbackCutoff)))")
+                                    return
+                                }
+                                WakeDiveLog.write("Stage 2 speech unavailable (\(reason)); falling back to Stage 1 (score=\(scoreStr) >= \(String(format: "%.2f", fallbackCutoff)))")
+                                reasonParts.append("stage 2 unavailable")
+                            }
                         }
+
+                        if let vResult = voiceOut {
+                            switch vResult {
+                            case .accepted(let sim, let thr, let ms):
+                                WakeDiveLog.write(String(format: "Voice Match ACCEPTED in %d ms (sim=%.3f >= %.2f)", ms, sim, thr))
+                                reasonParts.append(String(format: "voice %.2f", sim))
+                            case .rejected(let sim, let thr, let ms):
+                                WakeDiveLog.write(String(format: "Voice Match REJECTED in %d ms (sim=%.3f < %.2f)", ms, sim, thr))
+                                reject(String(format: "Ignored (other voice %.2f)", sim), cooldown: 1.0)
+                                return
+                            case .tooShort(let voicedMs):
+                                WakeDiveLog.write("Voice Match REJECTED (too short: \(voicedMs) ms voiced)")
+                                reject("Ignored (voice too short)")
+                                return
+                            case .failed(let msg):
+                                WakeDiveLog.write("Voice Match FAILED (\(msg)); failing closed")
+                                reject("Voice Match error", cooldown: 1.5)
+                                return
+                            case .notEnrolled, .modelNotInstalled:
+                                break
+                            }
+                        }
+
+                        self.coordinateAndTrigger(reason: reasonParts.joined(separator: " "), peakRmsDb: peakRmsDb)
                     }
                 }
             }

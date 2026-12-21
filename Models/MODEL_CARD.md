@@ -72,3 +72,18 @@
 
 - Trained entirely on synthetic positives; if a specific speaker's voice triggers inconsistently in a noisy room, lower the **Detection threshold** slider slightly in Wake Dive's menu bar popover (e.g. `0.88–0.94`) or re-train with a few real voice recordings mixed in.
 - Because `kahrendt/microwakeword` negative spectrogram packs are licensed under **CC-BY-NC-4.0** (and training mixes MUSAN, ESC-50, and FMA), these **trained weights (`hey_skydive.tflite`) are for non-commercial personal use only**. The Wake Dive application code and training scripts are Apache-2.0.
+
+---
+
+# Optional Model: Voice Match (`speaker_id_campplus_int8.mlpackage.zip`)
+
+Downloaded on demand from the [`models-v1`](https://github.com/altryne/wake-dive/releases/tag/models-v1) GitHub release only when a user clicks **Voice Match → Set up…** (or runs `wakedive-cli voice-fetch`), compiled on-device to `~/Library/Application Support/WakeDive/Models/speaker_id.mlmodelc` via `MLModel.compileModel(at:)`.
+
+- **Source:** [3D-Speaker](https://github.com/modelscope/3D-Speaker) `iic/speech_campplus_sv_en_voxceleb_16k` (Alibaba Tongyi Lab, `CAM++`, 7.18M params, 512-d embedding)
+- **Format:** Core ML `mlprogram` (macOS 14+), INT8 per-channel symmetric linear weight quantization, FP32 compute, dynamic input `[1, T, 80]` with `T ∈ [24, 200]` (`0.24–2.00 s` at 100 Hz; exact single-segment `CAM++` pooling since post-TDNN length `≤ 100`)
+- **Archive size:** `6,873,441` bytes (`6.55 MB` zipped)
+- **SHA-256:** `7aa73b2e6a58217ff6438975425469c053b4547c7a0a2fec4067a42352015acd`
+- **Frontend:** `KaldiFbank` (`vDSP`-accelerated 80-bin Kaldi log-mel filterbank, 16 kHz, 25 ms Povey window, 10 ms hop, `preemph = 0.97`, DC removal, `snip_edges = false`, 20–8000 Hz, per-utterance CMN). Matches `kaldi-native-fbank` to `RMSE = 9.97e-6` (`max_abs_diff = 4.22e-4`); Core ML embedding matches Python reference to `cosine = 1.0000000` (`max_abs_diff = 4.53e-7`).
+- **Latency (M3 Max, `.cpuOnly`):** `3.2 ms` for a `0.92 s` wake phrase (`5.0–5.8 ms` for `2.0 s` clips), warm; `~342 ms` cold load + first inference (lazy-loaded on first wake/enroll, `0%` idle CPU).
+- **Default threshold:** `0.34` (L2-normalized centroid cosine similarity; uses `max(overallCentroid, deviceCentroid)` when `≥ 3` samples exist for the active microphone alongside other mics). Calibrated on 1.0 s held-out single-speaker slices (5-clip enrollment: `min 0.415`, `p10 0.530`, `median 0.600`; `0.75 s`: `min 0.404`, `median 0.555`) vs. 40 unseen macOS `say` voices saying `"Hey Skydive"` (`max 0.129`, `0.286` separation gap) and public `sherpa-onnx` reference speakers (same `0.678–0.746` vs. different `-0.028–0.206`).
+- **License:** Apache-2.0 (per upstream 3D-Speaker repository).

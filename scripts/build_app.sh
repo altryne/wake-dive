@@ -62,6 +62,14 @@ else
   echo "WARNING: Models/hey_skydive.{json,tflite} not found; app will require selecting a custom model."
 fi
 
+# Optionally bundle the Voice Match Core ML model if pre-fetched locally (default stays ~2.6 MB;
+# otherwise Wake Dive downloads & compiles it once on-demand when the user sets up Voice Match).
+if [ -d "$ROOT/Models/speaker_id.mlmodelc" ]; then
+  cp -R "$ROOT/Models/speaker_id.mlmodelc" "$APP_DIR/Contents/Resources/Models/"
+elif [ -d "$ROOT/Models/speaker_id.mlpackage" ]; then
+  cp -R "$ROOT/Models/speaker_id.mlpackage" "$APP_DIR/Contents/Resources/Models/"
+fi
+
 # Generate AppIcon.icns from assets/icon.png (preferred) or assets/icon.svg if iconutil is available
 if command -v iconutil >/dev/null 2>&1; then
   TMP_ICON="$(mktemp -d)"
