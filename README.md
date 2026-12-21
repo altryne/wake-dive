@@ -5,70 +5,80 @@
 <h1 align="center">Wake Dive</h1>
 
 <p align="center">
-  A tiny (<strong>2.6 MB</strong>) native macOS menu bar app that listens locally for <strong>"Hey Skydive"</strong> and wakes OpenAI Skydive straight into <strong>voice mode</strong>.
+  Say <strong>"Hey Skydive"</strong> and a tiny menu bar app opens OpenAI Skydive straight into voice mode.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0D5BFF?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/model-60.9%20KB%20INT8-1AB2FF?style=flat-square" alt="60.9 KB INT8 model">
-  <img src="https://img.shields.io/badge/engine%20CPU-0.020%25%20of%201%20core-0A8F5B?style=flat-square" alt="0.020% CPU">
+  <img src="https://img.shields.io/badge/engine%20CPU-0.020%25%20of%201%20core-0A8F5B?style=flat-square" alt="0.020% of 1 core">
   <img src="https://img.shields.io/badge/license-Apache--2.0-555555?style=flat-square" alt="Apache-2.0">
 </p>
 
-No Python, no Electron, no TFLite runtime, and no cloud calls. Everything runs natively on Apple Silicon and is built to leave virtually no dent in your battery.
+Skydive's voice mode is great until it disconnects itself and never comes back on. I wanted to just say its name and have it ready again, without running yet another heavy always-on listener. So Wake Dive is small on purpose: one native app, a 60.9 KB model, everything on-device, no cloud calls.
 
-## Built for efficiency
+## How light is it?
 
-| Metric | Result (Apple M3 Max, macOS 26.7) |
+| | Result |
 |---|---|
-| Wake-word model | **60.9 KB** INT8 (`26,049` params, fits in L1 cache) |
-| App bundle | **2.6 MB** native Swift + C++ (zero third-party runtime dylibs) |
-| Wake-word engine alone (P-core / E-core) | **0.020%** P-core (`300 s` in `0.060 s`, 5,017× RT) · **0.088%** E-core |
-| Live mic (`4096`-frame buffer, 10 s, ungated) | **0.25% of 1 core** (`0.15%` user + `0.10%` kernel), `11.7 Hz` wakeups, `19.7 MB` RSS (`wakedive-cli`) |
-| Live mic (`512`-frame macOS default, reference model) | `0.92%` of 1 core, `93.7 Hz` wakeups |
+| App bundle | **~2.5 MB** native Swift + C++. No third-party runtime dylibs, no Python, no Electron, no TFLite runtime. |
+| Wake-word model | **60.9 KB** INT8, `26,049` params. Fits in L1 cache. |
+| Engine alone (300 s of audio, 10,000 inferences) | **0.016% of 1 core** on M4 (`0.049 s`, 6,122× real-time). On M3 Max: **0.020%** on a P-core (`0.060 s`, 5,017× real-time), **0.088%** on an E-core (`0.264 s`). |
+| Live mic (M3 Max, `4096`-frame buffer, 10 s, ungated) | **0.25% of 1 core** (`0.15%` user + `0.10%` kernel), `11.7 Hz` wakeups, `19.7 MB` RSS (`wakedive-cli`) |
+| For reference: macOS default `512`-frame buffer | `0.92%` of 1 core, `93.7 Hz` wakeups (earlier `wakedive-cli` check) |
 
-Why it stays so light:
+## How it stays out of your way
 
-- **8× fewer audio wakeups + Accelerate DSP:** Reads straight from CoreAudio in `~85 ms` bursts (`4096` frames / `11.7 Hz` at 48 kHz, scaled down to `1024` frames on 16 kHz USB mics to avoid extra lag), running `vDSP_desamp` resampling, `vDSP_fft_zrip` spectrogram FFTs, and hardware `sqrt` with a lock-free ring buffer.
-- **Direct ARM64 NEON engine:** Parses the `60.9 KB` `MixedNet` `.tflite` FlatBuffer straight into a zero-dependency C++ `vdotq_s32` streaming kernel with mirrored ring buffers — no TFLite interpreter overhead, no per-invoke allocations, and instant resets. Runs single-threaded on an efficiency core (`.utility` queue); an optional silence gate with an `0.85 s` pre-roll buffer skips FFT and inference entirely during quiet rooms.
-- **Zero-idle optional double-check:** Keeps a tiny `80 KB` rolling audio buffer and only invokes Apple's on-device `SFSpeechRecognizer` *after* the `60.9 KB` model triggers (`0%` idle CPU) to reject stray false wakes.
-- **Zero idle UI or polling:** No Dock icon, no background timers, and the live level meter only updates while the popover is open.
-- **Closes the mic when not in use:** Listens to CoreAudio and display/session events (zero polling) to drop to `0%` audio CPU while Skydive or another mic app (Zoom, calls, etc. — with a one-click **Ignore** for pre-warmed dictation apps) is active, during Mac sleep, or whenever your display is off/locked or switched away.
-- **Multi-Mac aware (zero idle traffic):** If you run Wake Dive on both a laptop and a Mac mini with both displays awake, a Mac with keyboard/mouse activity in the last 30 minutes (configurable) triggers immediately; a dormant Mac runs a `250 ms` local-network UDP check so only the active Mac opens Skydive.
-- **Keeps AirPods in stereo:** Defaults to your built-in microphone so Bluetooth headphones stay in full-quality audio instead of switching to call mode. You can pick any mic in the menu bar popover.
+- **No interpreter.** A small ARM64 NEON engine (`vdotq_s32`) reads the `.tflite` FlatBuffer directly into mirrored ring buffers and streams it. Apple Accelerate (`vDSP`) handles resampling and FFTs.
+- **Few wakeups.** Audio arrives in `~85 ms` bursts (`4096` frames at 48 kHz, scaled to `1024` frames on 16 kHz USB mics so webcams don't add lag). The audio callback is lock-free, and processing runs single-threaded on an efficiency core.
+- **Optional silence skip** with a `0.85 s` pre-roll buffer. It's off by default, since continuous listening already costs `0.15%` user CPU.
+- **Optional double-check.** On-device `SFSpeechRecognizer` only runs *after* the model fires, so it costs `0%` while idle. Turning it on lowers the wake threshold from `0.96` to `0.90` for easier detection.
+- **Mic closes completely** (0% audio CPU) while Skydive is talking, while another app uses your mic, during sleep, or when your display is off, locked, or switched away. Dictation apps like Hex that keep a mic warm get a one-click **Ignore**; passive visualizers like Codex's `system-audio-spectrum` are ignored automatically.
+- **Multi-Mac aware.** Got a laptop and a Mac mini? A Mac with keyboard or mouse input in the last 30 minutes (configurable) triggers right away. A dormant Mac does a `250 ms` UDP check on the local network first (no idle traffic), so only the Mac you're using opens Skydive.
+- **AirPods stay in stereo.** It defaults to the built-in mic, or the default non-Bluetooth external mic on a Mac mini.
+- **No idle UI.** No Dock icon, no background timers. The level meter only updates while the popover is open.
 
 ## Install
 
-Requires **macOS 14.0+ (Apple Silicon)** and Xcode Command Line Tools (`swift`).
+Requires **macOS 14.0+ on Apple Silicon**. A signed `.dmg` will be on [Releases](https://github.com/altryne/wake-dive/releases) once published. To build from source you need Xcode Command Line Tools (`swift`); `build_app.sh` handles the `MacOSX.sdk` fallback on CLT-only macOS 27 for you.
 
 ```bash
-git clone https://github.com/altryne/wake-dive.git
-cd wake-dive
-
+git clone https://github.com/altryne/wake-dive.git && cd wake-dive
 ./scripts/build_app.sh --install
 open /Applications/WakeDive.app
 ```
 
-*(Only pass `BUNDLE_TFLITE=1` if you want to bundle `libtensorflowlite_c.dylib` for a custom non-MixedNet `.tflite` model. To keep macOS Accessibility approved across rebuilds, sign with your Apple Developer identity: `CODESIGN_ID="…" CODESIGN_KEYCHAIN=~/Library/Keychains/login.keychain-db ./scripts/build_app.sh --install`.)*
+To keep Accessibility approved across rebuilds, sign with your own identity: `CODESIGN_ID="…" CODESIGN_KEYCHAIN=~/Library/Keychains/login.keychain-db ./scripts/build_app.sh --install`. Only set `BUNDLE_TFLITE=1` if you want to bundle `libtensorflowlite_c.dylib` for a custom non-MixedNet `.tflite` model. `scripts/release.sh` builds a signed, notarized `.dmg` locally, and `--publish` uploads it to GitHub Releases.
 
-On first launch, allow **Microphone** access, then click **Enable** for **Accessibility** in the Wake Dive popover so it can wake Skydive and switch it directly into voice mode (via Accessibility or a PID-targeted `⌘D`, so shortcuts never leak into your browser). You can also enable the optional on-device **Speech Recognition** double-check from the popover, customize shortcuts, switch to an Apple Shortcut or shell command, tune sensitivity, or load a different `microWakeWord` v2 model.
+On first launch, macOS will ask for a few permissions:
 
-*(macOS shows the standard orange menu bar indicator while Wake Dive is actively listening.)*
+- **Microphone**, to hear the wake phrase.
+- **Accessibility**, to open Skydive with `⌃Space` and switch it to voice mode. Click **Enable** and a small floating window appears so you can drag the Wake Dive icon straight into System Settings. If Skydive opens in typing mode, Wake Dive switches it via Accessibility or a `⌘D` sent only to Skydive's process, so shortcuts never leak into your browser.
+- **Speech Recognition** (optional), for the on-device double-check.
+- **Local Network**, only if you run it on more than one Mac.
+
+*(macOS shows its standard orange menu bar indicator while Wake Dive is actively listening.)*
 
 ## How the model was trained
 
-The bundled `60.9 KB` model ([Models/hey_skydive.tflite](Models/hey_skydive.tflite)) was trained with [microWakeWord](https://github.com/kahrendt/microWakeWord) v2 (`MixedNet`, quantized to INT8) on **26,000** synthetic `"Hey Skydive"` clips generated with Piper across 1,000+ US, UK, and multi-accent voices, **16,000** hard negatives across 187 confusable phrases, and **26,000** everyday conversational negatives across 12,000 phrases (with multi-accent voices balanced across positives and negatives). Clips were augmented with room reverb, music, and background noise, then trained for 40,000 steps against ambient speech, noise, and the MUSAN corpus.
+The model is [microWakeWord](https://github.com/kahrendt/microWakeWord) v2 (`MixedNet`, quantized to INT8). It learned from **26,000** synthetic `"Hey Skydive"` clips made with Piper across 1,000+ US, UK, and multi-accent voices, **16,000** hard negatives across 187 confusable phrases, and **26,000** everyday conversational negatives across 12,000 phrases, with accented voices balanced on both sides. Clips got room reverb, music, and background noise mixed in, then trained for 40,000 steps against ambient speech, noise, and MUSAN.
 
-At the default `0.96` threshold it logs **0 false positives across 6 phase-hours** of held-out conversational speech (2 hours tested across all three stride alignments, Stage 1 alone), **95.12% recall at 0.00 false accepts/hr** at `0.98` (`96.46%` at `0.375` FA/hr at `0.93`) on the noisy DiPCo streaming test set, and **37/40 recall with 0/30 false positives** on unseen macOS voices (the 3 misses are legacy robotic formant voices). See [Models/MODEL_CARD.md](Models/MODEL_CARD.md) for the full ROC table and details, or run the scripts in `training/` to train your own.
+How it holds up:
+
+- **0 false positives across 6 phase-hours** of held-out conversational speech at `0.96` (model alone, no double-check).
+- **95.12% recall at 0.00 false accepts/hr** at `0.98` on the noisy DiPCo test set (`96.46%` at `0.375` FA/hr at `0.93`).
+- **37/40 recall with 0/30 false positives** on unseen macOS voices. The 3 misses are legacy robotic formant voices.
+
+Full numbers are in [Models/MODEL_CARD.md](Models/MODEL_CARD.md), and the scripts to train your own are in [`training/`](training/).
 
 ## Credits
 
-Huge thanks to **[CoreWeave](https://www.coreweave.com/)** for the GPUs. The full training run (data generation, augmentation, training, and quantization) took about 58 minutes on a CoreWeave RTX PRO 6000 Blackwell sandbox.
+Thanks to **[CoreWeave](https://www.coreweave.com/)** for the GPUs. The whole training run took about 58 minutes on an RTX PRO 6000 Blackwell sandbox.
 
 Built as part of **[The Forge](https://thursdai.news/forge)**.
 
 ## License
 
-The app and training scripts are licensed under [Apache-2.0](LICENSE) (bundling Apache-2.0 / BSD-3-Clause TFLite Micro components). The pretrained `Models/hey_skydive.tflite` weights are for non-commercial personal use only; see [Models/MODEL_CARD.md](Models/MODEL_CARD.md) for details.
+The app and training scripts are [Apache-2.0](LICENSE), including Apache-2.0 / BSD-3-Clause TFLite Micro frontend components. The pretrained `Models/hey_skydive.tflite` weights are for non-commercial personal use only; see [Models/MODEL_CARD.md](Models/MODEL_CARD.md).
 
 *Wake Dive is an independent project and is not affiliated with or endorsed by OpenAI.*

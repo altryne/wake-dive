@@ -63,8 +63,10 @@
 
 ## Performance & Parity
 
-- **Apple M3 Max (1 thread, `libtensorflowlite_c`):** 300 s of audio (10,000 inferences) in `0.1551 s` (`RTF = 0.000517`, **0.052% of 1 core**, 1,934× real-time).
-- **Live mic (`4096`-frame AUHAL, 48 kHz → 16 kHz 23-tap FIR, continuous ungated, 6 s run):** `0.29%` CPU (of 1 core), `20.8 MB` RSS, `11.6 Hz` IOProc wakeups, `0` dropped samples.
+- **Apple M3 Max — native ARM64 NEON `MixedNet` + `vDSP` FFT (default, zero TFLite dylib):** 300 s of audio (10,000 inferences) in `0.0598 s` on a P-core (`RTF = 0.000199`, **0.020% of 1 core**, 5,017× real-time) and `0.2637 s` on an E-core (`0.088%` of 1 core).
+- **Apple M4 — native ARM64 NEON `MixedNet` + `vDSP` FFT:** 300 s of audio in `0.0490 s` (`RTF = 0.000163`, **0.016% of 1 core**, 6,122× real-time).
+- **Apple M3 Max — live mic (`4096`-frame AUHAL, 48 kHz → 16 kHz `vDSP_desamp` 23-tap FIR, continuous ungated, 10 s `wakedive-cli bench-mic`):** `0.25%` CPU (`0.15%` user + `0.10%` kernel), `19.7 MB` RSS, `11.7 Hz` IOProc wakeups, `0` dropped samples.
+- **Native parity vs. reference `pymicro-wakeword` / `libtensorflowlite_c`:** The `vDSP` float32 FFT + NEON `MixedNet` path matches the same detection counts at `cutoff = 0.96` (`37/40` OOD pos, `0/30` OOD neg, `0/4` across the 2 hours of held-out speech); individual `NEON` vs. `TFLite` probabilities agree within `±1` quantized `int8` output logit step (verified in `testNativeNEONMatchesTFLiteInterpreter`).
 
 ## Limitations & License
 
