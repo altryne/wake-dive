@@ -83,7 +83,7 @@ public struct KeyCombo: Codable, Equatable {
 }
 
 public struct WakeDiveConfig: Codable, Equatable {
-    public static let currentVersion = 2
+    public static let currentVersion = 3
 
     public var configVersion: Int = WakeDiveConfig.currentVersion
     public var enabled: Bool = true
@@ -106,6 +106,7 @@ public struct WakeDiveConfig: Codable, Equatable {
 
     public var pauseDuringSkydive: Bool = true
     public var pauseDuringOtherMicApps: Bool = true
+    public var pauseWhenDisplayOff: Bool = true
     public var resumeDelaySeconds: Double = 0.7
     public var cooldownSeconds: Double = 2.5
 
@@ -136,6 +137,7 @@ public struct WakeDiveConfig: Codable, Equatable {
         self.energyGateHangoverSeconds = try c.decodeIfPresent(Double.self, forKey: .energyGateHangoverSeconds) ?? 1.8
         self.pauseDuringSkydive = try c.decodeIfPresent(Bool.self, forKey: .pauseDuringSkydive) ?? true
         self.pauseDuringOtherMicApps = try c.decodeIfPresent(Bool.self, forKey: .pauseDuringOtherMicApps) ?? true
+        self.pauseWhenDisplayOff = try c.decodeIfPresent(Bool.self, forKey: .pauseWhenDisplayOff) ?? true
         self.resumeDelaySeconds = try c.decodeIfPresent(Double.self, forKey: .resumeDelaySeconds) ?? 0.7
         self.cooldownSeconds = try c.decodeIfPresent(Double.self, forKey: .cooldownSeconds) ?? 2.5
         self.triggerMode = try c.decodeIfPresent(TriggerActionMode.self, forKey: .triggerMode) ?? .skydiveShortcut
@@ -157,6 +159,9 @@ public struct WakeDiveConfig: Codable, Equatable {
             self.verifyWithOnDeviceSpeech = true
             self.pauseDuringOtherMicApps = true
             self.energyGateEnabled = false
+        }
+        if savedVersion < 3 {
+            self.pauseWhenDisplayOff = true
         }
         self.configVersion = WakeDiveConfig.currentVersion
     }

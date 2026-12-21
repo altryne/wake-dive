@@ -249,6 +249,7 @@ struct SettingsView: View {
             Toggle("Double-check phrase on-device", isOn: $settings.config.verifyWithOnDeviceSpeech)
             Toggle("Pause while Skydive is listening", isOn: $settings.config.pauseDuringSkydive)
             Toggle("Pause when another app uses mic", isOn: $settings.config.pauseDuringOtherMicApps)
+            Toggle("Pause when display is off or locked", isOn: $settings.config.pauseWhenDisplayOff)
             Toggle("Adaptive silence gate (optional)", isOn: $settings.config.energyGateEnabled)
             Toggle("Play subtle chime on wake", isOn: $settings.config.playTriggerChime)
             Toggle("Launch at login", isOn: Binding(

@@ -9,6 +9,9 @@ public enum ListenerState: Equatable {
     case pausedByUser
     case pausedForSkydive
     case pausedForOtherApp(String)
+    case pausedForDisplayOff
+    case pausedForLockedScreen
+    case pausedForInactiveSession
     case pausedForSleep
     case listening(deviceName: String, bufferFrames: UInt32)
     case triggering
@@ -21,6 +24,9 @@ public enum ListenerState: Equatable {
         case .pausedByUser: return "Paused"
         case .pausedForSkydive: return "Skydive Active"
         case .pausedForOtherApp(let app): return "Paused (\(app))"
+        case .pausedForDisplayOff: return "Paused (Display Off)"
+        case .pausedForLockedScreen: return "Paused (Locked)"
+        case .pausedForInactiveSession: return "Paused (Inactive)"
         case .pausedForSleep: return "Sleeping"
         case .listening: return "Listening"
         case .triggering: return "Waking Skydive…"
@@ -34,7 +40,7 @@ public enum ListenerState: Equatable {
         case .listening: return "waveform.circle.fill"
         case .triggering: return "bolt.circle.fill"
         case .pausedForSkydive: return "bubble.left.and.waveform"
-        case .pausedByUser, .pausedForOtherApp, .pausedForSleep, .stopped: return "waveform.slash"
+        case .pausedByUser, .pausedForOtherApp, .pausedForDisplayOff, .pausedForLockedScreen, .pausedForInactiveSession, .pausedForSleep, .stopped: return "waveform.slash"
         case .needsMicrophonePermission, .error: return "exclamationmark.triangle"
         }
     }
@@ -81,6 +87,7 @@ public final class WakeDiveController: ObservableObject {
 
     private let capture = AudioCapture()
     private let monitor = CoreAudioMonitor()
+    private let displayMonitor = DisplayMonitor()
     private let gate = EnergyGate()
     private let speechVerifier = SpeechVerifier()
     private var engine: MicroWakeWordEngine?
@@ -135,6 +142,11 @@ public final class WakeDiveController: ObservableObject {
         }
         monitor.start()
 
+        displayMonitor.onChange = { [weak self] displayState in
+            self?.handleDisplayStateChanged(displayState)
+        }
+        displayMonitor.start()
+
         let wsnc = NSWorkspace.shared.notificationCenter
         wsnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             self?.isSleeping = true
@@ -158,6 +170,7 @@ public final class WakeDiveController: ObservableObject {
         capture.stop()
         capture.removeHardwareListeners()
         monitor.stop()
+        displayMonitor.stop()
         state = .stopped
     }
 
@@ -300,6 +313,18 @@ public final class WakeDiveController: ObservableObject {
         }
     }
 
+    private func handleDisplayStateChanged(_ displayState: DisplayState) {
+        WakeDiveLog.write("Display state: \(displayState.summary)")
+        guard settings.config.pauseWhenDisplayOff else { return }
+        if !displayState.isDisplayAvailable {
+            pendingResumeWork?.cancel()
+            reconcile()
+        } else {
+            // Brief settle delay when a display wakes or reconnects (e.g. USB-C monitor hub).
+            scheduleReconcile(delay: 0.35)
+        }
+    }
+
     private func handleActiveMicProcessesChanged(_ active: Set<AudioInputProcess>) {
         let wasSkydive = skydiveActive
         let wasOther = !otherActiveApps.isEmpty
@@ -352,6 +377,15 @@ public final class WakeDiveController: ObservableObject {
         if isSleeping {
             capture.stop()
             state = .pausedForSleep
+            return
+        }
+        if cfg.pauseWhenDisplayOff, let reason = displayMonitor.refresh(forceEmit: false).pauseReason {
+            capture.stop()
+            switch reason {
+            case .displayOff: state = .pausedForDisplayOff
+            case .screenLocked: state = .pausedForLockedScreen
+            case .inactiveSession: state = .pausedForInactiveSession
+            }
             return
         }
         if isTriggerInFlight {
@@ -514,6 +548,10 @@ public final class WakeDiveController: ObservableObject {
     }
 
     private func handleStage1Detection(probability: Float, shouldVerify: Bool) {
+        if settings.config.pauseWhenDisplayOff && !displayMonitor.refresh(forceEmit: false).isDisplayAvailable {
+            reconcile()
+            return
+        }
         let scoreStr = String(format: "%.3f", probability)
         if shouldVerify && SpeechVerifier.isAuthorized && SpeechVerifier.supportsOnDevice {
             isVerifyingInFlight = true
@@ -536,6 +574,10 @@ public final class WakeDiveController: ObservableObject {
                         guard let self else { return }
                         self.isVerifyingInFlight = false
                         guard self.settings.config.enabled, !self.isSleeping, !self.skydiveActive else { return }
+                        if self.settings.config.pauseWhenDisplayOff && !self.displayMonitor.refresh(forceEmit: false).isDisplayAvailable {
+                            self.reconcile()
+                            return
+                        }
                         switch result {
                         case .accepted(let transcript):
                             WakeDiveLog.write("Stage 2 ACCEPTED in \(ms) ms (score=\(scoreStr), transcript=\"\(transcript)\")")

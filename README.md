@@ -33,7 +33,7 @@ Why it stays so light:
 - **Single-threaded on efficiency cores:** Runs `libtensorflowlite_c` on 1 thread with no background threadpool, scheduled on a `.utility` queue. Because continuous inference uses only `0.052%` of a core, the optional silence gate defaults to off so quiet wakes are never clipped.
 - **Zero-idle optional double-check:** Keeps a tiny `80 KB` rolling 2.5 s audio buffer and only invokes Apple's on-device `SFSpeechRecognizer` *after* the `60.9 KB` model triggers (`0%` idle CPU) to reject stray false wakes.
 - **Zero idle UI or polling:** No Dock icon, no background timers, and the live level meter only updates while the popover is open.
-- **Closes the mic while Skydive or another app is talking:** Listens to CoreAudio state events to drop to `0%` audio CPU while Skydive or another mic app (Zoom, calls, etc.) is active, then automatically resumes when it finishes. Also pauses during Mac sleep.
+- **Closes the mic when not in use:** Listens to CoreAudio and display/session events (zero polling) to drop to `0%` audio CPU while Skydive or another mic app (Zoom, calls, etc.) is active, during Mac sleep, or whenever your display is off/locked or switched away — handy when running Wake Dive on both a laptop and a Mac mini.
 - **Keeps AirPods in stereo:** Defaults to your built-in microphone so Bluetooth headphones stay in full-quality audio instead of switching to call mode. You can pick any mic in the menu bar popover.
 
 ## Install

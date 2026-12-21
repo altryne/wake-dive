@@ -164,9 +164,52 @@ final class WakeDiveCoreTests: XCTestCase {
         XCTAssertEqual(decoded.voiceVerifyTimeoutSeconds, 2.5)
         XCTAssertTrue(decoded.verifyWithOnDeviceSpeech)
         XCTAssertTrue(decoded.pauseDuringOtherMicApps)
+        XCTAssertTrue(decoded.pauseWhenDisplayOff)
         XCTAssertFalse(decoded.energyGateEnabled)
         // Preserves user preferences
         XCTAssertTrue(decoded.playTriggerChime)
         XCTAssertEqual(decoded.bufferFrames, 2048)
+    }
+
+    func testConfigV2MigrationAndDisplayPauseOverride() throws {
+        let v2JSON = """
+        {
+          "configVersion": 2,
+          "enabled": true,
+          "pauseDuringOtherMicApps": false
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(WakeDiveConfig.self, from: v2JSON)
+        XCTAssertEqual(decoded.configVersion, WakeDiveConfig.currentVersion)
+        XCTAssertFalse(decoded.pauseDuringOtherMicApps)
+        XCTAssertTrue(decoded.pauseWhenDisplayOff)
+
+        let v3OptOut = """
+        {
+          "configVersion": 3,
+          "pauseWhenDisplayOff": false
+        }
+        """.data(using: .utf8)!
+        let decodedOptOut = try JSONDecoder().decode(WakeDiveConfig.self, from: v3OptOut)
+        XCTAssertFalse(decodedOptOut.pauseWhenDisplayOff)
+    }
+
+    func testDisplayStatePauseReasons() {
+        let awake = DisplayState(activeDisplayCount: 1, onlineDisplayCount: 1, screensAsleep: false, screenLocked: false, sessionOnConsole: true)
+        XCTAssertTrue(awake.isDisplayAvailable)
+        XCTAssertNil(awake.pauseReason)
+
+        let asleep = DisplayState(activeDisplayCount: 0, onlineDisplayCount: 1, screensAsleep: true, screenLocked: false, sessionOnConsole: true)
+        XCTAssertFalse(asleep.isDisplayAvailable)
+        XCTAssertEqual(asleep.pauseReason, .displayOff)
+
+        let noDisplays = DisplayState(activeDisplayCount: 0, onlineDisplayCount: 0, screensAsleep: false, screenLocked: false, sessionOnConsole: true)
+        XCTAssertEqual(noDisplays.pauseReason, .displayOff)
+
+        let locked = DisplayState(activeDisplayCount: 1, onlineDisplayCount: 1, screensAsleep: false, screenLocked: true, sessionOnConsole: true)
+        XCTAssertEqual(locked.pauseReason, .screenLocked)
+
+        let inactive = DisplayState(activeDisplayCount: 1, onlineDisplayCount: 1, screensAsleep: false, screenLocked: false, sessionOnConsole: false)
+        XCTAssertEqual(inactive.pauseReason, .inactiveSession)
     }
 }

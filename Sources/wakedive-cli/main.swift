@@ -99,6 +99,7 @@ do {
     case "trigger-status":
         print("Accessibility trusted:", SkydiveTrigger.isAccessibilityTrusted(prompt: false))
         print("Speech authorized:", SpeechVerifier.isAuthorized, "supportsOnDevice:", SpeechVerifier.supportsOnDevice)
+        print("Display:", DisplayMonitor.snapshot().summary)
         print("Skydive mic active:", CoreAudioMonitor.isSkydiveListening())
         let active = CoreAudioMonitor.snapshotActiveInputProcesses(excludingPID: getpid())
         print("Other active mic processes:", active.map(\.bundleID).sorted())
