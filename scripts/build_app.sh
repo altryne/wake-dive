@@ -23,6 +23,9 @@ fi
 if [ -z "${SDKROOT:-}" ]; then
   CLT_SDKS="/Library/Developer/CommandLineTools/SDKs"
   ACTIVE_SDK="$(xcrun --show-sdk-path 2>/dev/null || true)"
+  if [ -n "$ACTIVE_SDK" ]; then
+    ACTIVE_SDK="$(cd -P "$ACTIVE_SDK" 2>/dev/null && pwd || echo "$ACTIVE_SDK")"
+  fi
   if [[ "$ACTIVE_SDK" == "$CLT_SDKS"/MacOSX27*.sdk ]] && [ ! -f "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]; then
     FALLBACK_SDK="$(ls -d "$CLT_SDKS"/MacOSX26*.sdk 2>/dev/null | sort -V | tail -n 1 || true)"
     if [ -n "$FALLBACK_SDK" ]; then
