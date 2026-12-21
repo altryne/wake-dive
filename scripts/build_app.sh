@@ -8,10 +8,12 @@ VERSION="${VERSION:-0.1.0}"
 OUT_DIR="$ROOT/build"
 APP_DIR="$OUT_DIR/${APP_NAME}.app"
 CODESIGN_ID="${CODESIGN_ID:--}"
+CODESIGN_KEYCHAIN="${CODESIGN_KEYCHAIN:-}"
+BUNDLE_TFLITE="${BUNDLE_TFLITE:-0}"
 
 cd "$ROOT"
 
-if [ ! -s "$ROOT/Vendor/lib/libtensorflowlite_c.dylib" ]; then
+if [ "$BUNDLE_TFLITE" = "1" ] && [ ! -s "$ROOT/Vendor/lib/libtensorflowlite_c.dylib" ]; then
   "$ROOT/scripts/fetch_deps.sh"
 fi
 
@@ -46,8 +48,10 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources/Models"
 
 cp "$BIN" "$APP_DIR/Contents/MacOS/$APP_NAME"
-cp "$ROOT/Vendor/lib/libtensorflowlite_c.dylib" "$APP_DIR/Contents/Frameworks/"
-chmod 755 "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib"
+if [ "$BUNDLE_TFLITE" = "1" ] && [ -s "$ROOT/Vendor/lib/libtensorflowlite_c.dylib" ]; then
+  cp "$ROOT/Vendor/lib/libtensorflowlite_c.dylib" "$APP_DIR/Contents/Frameworks/"
+  chmod 755 "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib"
+fi
 
 if [ -f "$ROOT/Models/hey_skydive.json" ] && [ -f "$ROOT/Models/hey_skydive.tflite" ]; then
   cp "$ROOT/Models/hey_skydive.json" "$ROOT/Models/hey_skydive.tflite" "$APP_DIR/Contents/Resources/Models/"
@@ -117,13 +121,22 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Sign dylib first, then app bundle (enable Hardened Runtime + secure timestamp for Developer ID / non-adhoc)
+# Sign dylib (if bundled) first, then app bundle.
+# Pass CODESIGN_KEYCHAIN=~/Library/Keychains/login.keychain-db to target a specific keychain.
+KC_ARGS=()
+if [ -n "$CODESIGN_KEYCHAIN" ]; then
+  KC_ARGS=(--keychain "$CODESIGN_KEYCHAIN")
+fi
 if [ "$CODESIGN_ID" = "-" ]; then
-  codesign --force --sign - "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib"
+  if [ -f "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib" ]; then
+    codesign --force --sign - "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib"
+  fi
   codesign --force --entitlements "$ROOT/scripts/WakeDive.entitlements" --sign - "$APP_DIR"
 else
-  codesign --force --options runtime --timestamp --sign "$CODESIGN_ID" "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib"
-  codesign --force --options runtime --timestamp --entitlements "$ROOT/scripts/WakeDive.entitlements" --sign "$CODESIGN_ID" "$APP_DIR"
+  if [ -f "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib" ]; then
+    codesign --force --options runtime --timestamp "${KC_ARGS[@]}" --sign "$CODESIGN_ID" "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib"
+  fi
+  codesign --force --options runtime --timestamp "${KC_ARGS[@]}" --entitlements "$ROOT/scripts/WakeDive.entitlements" --sign "$CODESIGN_ID" "$APP_DIR"
 fi
 
 echo "Built $APP_DIR ($(du -sh "$APP_DIR" | awk '{print $1}'))"

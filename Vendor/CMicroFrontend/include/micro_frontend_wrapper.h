@@ -15,14 +15,16 @@ typedef struct WDMicroWakeWordInfo {
     int32_t feature_size;
     int32_t input_type;   // 3 = uint8, 9 = int8
     int32_t output_type;  // 3 = uint8, 9 = int8
+    int32_t using_native_neon; // 1 = direct NEON MixedNet, 0 = libtensorflowlite_c
     float input_scale;
     int32_t input_zero_point;
     float output_scale;
     int32_t output_zero_point;
 } WDMicroWakeWordInfo;
 
-// Loads libtensorflowlite_c from dylib_path (if already loaded in process, reuses it)
-// and initializes the TFLite Micro audio frontend + streaming TFLite interpreter.
+// Loads model_path using the built-in NEON MixedNet engine when compatible (no dylib
+// needed), or falls back to libtensorflowlite_c at dylib_path (if provided and non-empty).
+// Initializes the TFLite Micro audio frontend + streaming model state.
 // Returns NULL on failure and writes a human-readable message into err_buf (if provided).
 WDMicroWakeWord *wd_mww_create(
     const char *dylib_path,

@@ -100,9 +100,9 @@ public struct WakeDiveConfig: Codable, Equatable {
     // micro_frontend + 60 KB INT8 MixedNet uses ~0.054% of one core continuously,
     // so the silence gate defaults to off to guarantee zero clipping of quiet utterances.
     public var energyGateEnabled: Bool = false
-    public var energyGateFloorDb: Float = -50.0
-    public var energyGateMarginDb: Float = 6.0
-    public var energyGateHangoverSeconds: Double = 1.8
+    public var energyGateFloorDb: Float = -58.0
+    public var energyGateMarginDb: Float = 4.5
+    public var energyGateHangoverSeconds: Double = 2.0
 
     public var pauseDuringSkydive: Bool = true
     public var pauseDuringOtherMicApps: Bool = true
@@ -135,9 +135,9 @@ public struct WakeDiveConfig: Codable, Equatable {
         self.cutoffOverride = try c.decodeIfPresent(Float.self, forKey: .cutoffOverride)
         self.verifyWithOnDeviceSpeech = try c.decodeIfPresent(Bool.self, forKey: .verifyWithOnDeviceSpeech) ?? true
         self.energyGateEnabled = try c.decodeIfPresent(Bool.self, forKey: .energyGateEnabled) ?? false
-        self.energyGateFloorDb = try c.decodeIfPresent(Float.self, forKey: .energyGateFloorDb) ?? -50.0
-        self.energyGateMarginDb = try c.decodeIfPresent(Float.self, forKey: .energyGateMarginDb) ?? 6.0
-        self.energyGateHangoverSeconds = try c.decodeIfPresent(Double.self, forKey: .energyGateHangoverSeconds) ?? 1.8
+        self.energyGateFloorDb = try c.decodeIfPresent(Float.self, forKey: .energyGateFloorDb) ?? -58.0
+        self.energyGateMarginDb = try c.decodeIfPresent(Float.self, forKey: .energyGateMarginDb) ?? 4.5
+        self.energyGateHangoverSeconds = try c.decodeIfPresent(Double.self, forKey: .energyGateHangoverSeconds) ?? 2.0
         self.pauseDuringSkydive = try c.decodeIfPresent(Bool.self, forKey: .pauseDuringSkydive) ?? true
         self.pauseDuringOtherMicApps = try c.decodeIfPresent(Bool.self, forKey: .pauseDuringOtherMicApps) ?? true
         self.ignoredMicBundleIDs = try c.decodeIfPresent([String].self, forKey: .ignoredMicBundleIDs) ?? []

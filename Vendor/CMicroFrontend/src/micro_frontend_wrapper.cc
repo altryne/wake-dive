@@ -1,4 +1,5 @@
 #include "micro_frontend_wrapper.h"
+#include "mixednet_neon.h"
 
 #include <atomic>
 #include <cmath>
@@ -141,6 +142,7 @@ struct WDMicroWakeWord {
     std::string model_path;
     int32_t num_threads = 1;
 
+    WDMixedNet *native_net = nullptr;
     void *model = nullptr;
     void *options = nullptr;
     void *interpreter = nullptr;
@@ -184,6 +186,23 @@ static bool rebuild_interpreter_only(WDMicroWakeWord *ctx, char *err, size_t err
     }
     ctx->accumulated_frames = 0;
     return true;
+}
+
+static void populate_quant_lut(WDMicroWakeWord *ctx) {
+    ctx->quant_input.assign(static_cast<size_t>(ctx->info.stride) * kFeatureSize, 0);
+    const float inv_scale = kFloat32Scale / ctx->info.input_scale;
+    const float zp = static_cast<float>(ctx->info.input_zero_point);
+    for (size_t v = 0; v < 1024; ++v) {
+        const float q = std::nearbyintf(static_cast<float>(v) * inv_scale + zp);
+        if (ctx->info.input_type == kTfLiteInt8) {
+            const float clamped = q < -128.0f ? -128.0f : (q > 127.0f ? 127.0f : q);
+            ctx->quant_lut[v] = static_cast<uint8_t>(static_cast<int8_t>(clamped));
+        } else {
+            const float clamped = q < 0.0f ? 0.0f : (q > 255.0f ? 255.0f : q);
+            ctx->quant_lut[v] = static_cast<uint8_t>(clamped);
+        }
+    }
+    ctx->accumulated_frames = 0;
 }
 
 static bool build_interpreter(WDMicroWakeWord *ctx, char *err, size_t err_len) {
@@ -238,20 +257,7 @@ static bool build_interpreter(WDMicroWakeWord *ctx, char *err, size_t err_len) {
         return false;
     }
 
-    ctx->quant_input.assign(static_cast<size_t>(ctx->info.stride) * kFeatureSize, 0);
-    const float inv_scale = kFloat32Scale / ctx->info.input_scale;
-    const float zp = static_cast<float>(ctx->info.input_zero_point);
-    for (size_t v = 0; v < 1024; ++v) {
-        const float q = std::nearbyintf(static_cast<float>(v) * inv_scale + zp);
-        if (ctx->info.input_type == kTfLiteInt8) {
-            const float clamped = q < -128.0f ? -128.0f : (q > 127.0f ? 127.0f : q);
-            ctx->quant_lut[v] = static_cast<uint8_t>(static_cast<int8_t>(clamped));
-        } else {
-            const float clamped = q < 0.0f ? 0.0f : (q > 255.0f ? 255.0f : q);
-            ctx->quant_lut[v] = static_cast<uint8_t>(clamped);
-        }
-    }
-    ctx->accumulated_frames = 0;
+    populate_quant_lut(ctx);
     return true;
 }
 
@@ -264,8 +270,8 @@ WDMicroWakeWord *wd_mww_create(
     char *err_buf,
     size_t err_buf_len
 ) {
-    if (!dylib_path || !model_path) {
-        set_err(err_buf, err_buf_len, "dylib_path and model_path are required");
+    if (!model_path || !*model_path) {
+        set_err(err_buf, err_buf_len, "model_path is required");
         return nullptr;
     }
     auto *ctx = new (std::nothrow) WDMicroWakeWord();
@@ -276,13 +282,36 @@ WDMicroWakeWord *wd_mww_create(
     ctx->model_path = model_path;
     ctx->num_threads = num_threads;
 
-    if (!load_api(ctx->api, dylib_path, err_buf, err_buf_len)) {
-        wd_mww_destroy(ctx);
-        return nullptr;
-    }
-    if (!build_interpreter(ctx, err_buf, err_buf_len)) {
-        wd_mww_destroy(ctx);
-        return nullptr;
+    // Prefer the direct zero-dependency NEON MixedNet engine unless disabled for parity testing.
+    const char *force_tflite = std::getenv("WAKEDIVE_FORCE_TFLITE");
+    WDMixedNetInfo ninfo{};
+    if ((!force_tflite || force_tflite[0] == '0') &&
+        (ctx->native_net = wd_mixednet_load(model_path, &ninfo)) != nullptr) {
+        ctx->info.stride = ninfo.stride;
+        ctx->info.feature_size = ninfo.feature_size;
+        ctx->info.input_type = kTfLiteInt8;
+        ctx->info.output_type = kTfLiteUInt8;
+        ctx->info.using_native_neon = 1;
+        ctx->info.input_scale = ninfo.input_scale;
+        ctx->info.input_zero_point = ninfo.input_zero_point;
+        ctx->info.output_scale = ninfo.output_scale;
+        ctx->info.output_zero_point = ninfo.output_zero_point;
+        populate_quant_lut(ctx);
+    } else {
+        if (!dylib_path || !*dylib_path) {
+            set_err(err_buf, err_buf_len, "Model is not a supported MixedNet topology and libtensorflowlite_c.dylib was not provided");
+            wd_mww_destroy(ctx);
+            return nullptr;
+        }
+        if (!load_api(ctx->api, dylib_path, err_buf, err_buf_len)) {
+            wd_mww_destroy(ctx);
+            return nullptr;
+        }
+        if (!build_interpreter(ctx, err_buf, err_buf_len)) {
+            wd_mww_destroy(ctx);
+            return nullptr;
+        }
+        ctx->info.using_native_neon = 0;
     }
 
     init_frontend_config(&ctx->frontend_cfg);
@@ -300,6 +329,10 @@ void wd_mww_destroy(WDMicroWakeWord *ctx) {
     if (ctx->frontend_initialized) {
         FrontendFreeStateContents(&ctx->frontend_state);
         ctx->frontend_initialized = false;
+    }
+    if (ctx->native_net) {
+        wd_mixednet_destroy(ctx->native_net);
+        ctx->native_net = nullptr;
     }
     if (ctx->interpreter && ctx->api.InterpreterDelete) {
         ctx->api.InterpreterDelete(ctx->interpreter);
@@ -327,8 +360,11 @@ int32_t wd_mww_reset(WDMicroWakeWord *ctx) {
     ctx->pcm_pending_count = 0;
     ctx->accumulated_frames = 0;
     if (ctx->frontend_initialized) {
-        FrontendFreeStateContents(&ctx->frontend_state);
-        FrontendPopulateState(&ctx->frontend_cfg, &ctx->frontend_state, kSampleRate);
+        FrontendReset(&ctx->frontend_state);
+    }
+    if (ctx->native_net) {
+        wd_mixednet_reset(ctx->native_net);
+        return 0;
     }
     // Note: TfLiteInterpreterResetVariableTensors zeroes raw bytes rather than restoring
     // quantized streaming CALL_ONCE initial states; recreate the interpreter from the
@@ -341,6 +377,10 @@ int32_t wd_mww_reset(WDMicroWakeWord *ctx) {
 int32_t wd_mww_reset_model(WDMicroWakeWord *ctx) {
     if (!ctx) return -1;
     ctx->accumulated_frames = 0;
+    if (ctx->native_net) {
+        wd_mixednet_reset(ctx->native_net);
+        return 0;
+    }
     return (ctx->model && ctx->options)
         ? (rebuild_interpreter_only(ctx, nullptr, 0) ? 0 : -1)
         : (build_interpreter(ctx, nullptr, 0) ? 0 : -1);
@@ -402,26 +442,37 @@ int32_t wd_mww_process_pcm16(
             ctx->accumulated_frames += 1;
             if (ctx->accumulated_frames == ctx->info.stride) {
                 ctx->accumulated_frames = 0;
-                ctx->api.TensorCopyFromBuffer(
-                    ctx->input_tensor,
-                    ctx->quant_input.data(),
-                    ctx->quant_input.size()
-                );
-                if (ctx->api.InterpreterInvoke(ctx->interpreter) == kTfLiteOk) {
-                    float prob = 0.0f;
-                    if (ctx->info.output_type == kTfLiteInt8) {
-                        int8_t raw = 0;
-                        ctx->api.TensorCopyToBuffer(ctx->output_tensor, &raw, 1);
-                        prob = (static_cast<float>(raw) - static_cast<float>(ctx->info.output_zero_point)) * ctx->info.output_scale;
-                    } else {
-                        uint8_t raw = 0;
-                        ctx->api.TensorCopyToBuffer(ctx->output_tensor, &raw, 1);
-                        prob = (static_cast<float>(raw) - static_cast<float>(ctx->info.output_zero_point)) * ctx->info.output_scale;
-                    }
+                if (ctx->native_net) {
+                    const float prob = wd_mixednet_invoke(
+                        ctx->native_net,
+                        reinterpret_cast<const int8_t *>(ctx->quant_input.data())
+                    );
                     if (out_probs && emitted < max_probs) {
                         out_probs[emitted] = prob;
                     }
                     emitted += 1;
+                } else {
+                    ctx->api.TensorCopyFromBuffer(
+                        ctx->input_tensor,
+                        ctx->quant_input.data(),
+                        ctx->quant_input.size()
+                    );
+                    if (ctx->api.InterpreterInvoke(ctx->interpreter) == kTfLiteOk) {
+                        float prob = 0.0f;
+                        if (ctx->info.output_type == kTfLiteInt8) {
+                            int8_t raw = 0;
+                            ctx->api.TensorCopyToBuffer(ctx->output_tensor, &raw, 1);
+                            prob = (static_cast<float>(raw) - static_cast<float>(ctx->info.output_zero_point)) * ctx->info.output_scale;
+                        } else {
+                            uint8_t raw = 0;
+                            ctx->api.TensorCopyToBuffer(ctx->output_tensor, &raw, 1);
+                            prob = (static_cast<float>(raw) - static_cast<float>(ctx->info.output_zero_point)) * ctx->info.output_scale;
+                        }
+                        if (out_probs && emitted < max_probs) {
+                            out_probs[emitted] = prob;
+                        }
+                        emitted += 1;
+                    }
                 }
             }
         }

@@ -1,8 +1,9 @@
 import Foundation
 
 /// Lightweight adaptive RMS energy gate with hangover.
-/// Keeps the microfrontend PCAN noise reduction warm at all times, while allowing
-/// the caller to skip TFLite neural-network invocations during sustained silence.
+/// Computes RMS with integer multiply-accumulate (zero per-sample floating-point divide)
+/// so the caller can skip the entire spectrogram frontend and neural network during silence,
+/// then replay a short PCM pre-roll buffer when `didJustOpen` fires to warm PCAN cleanly.
 public final class EnergyGate {
     public private(set) var noiseFloorDb: Float = -60.0
     public private(set) var lastRmsDb: Float = -90.0
@@ -22,25 +23,25 @@ public final class EnergyGate {
     }
 
     /// Evaluates a chunk of 16 kHz Int16 PCM samples.
-    /// Returns `(shouldRunInference, shouldResetModelNow)`.
+    /// Returns `(runInference, didJustOpen, resetModel)`.
     public func evaluate(
         samples: UnsafeBufferPointer<Int16>,
         floorDb: Float,
         marginDb: Float,
         hangoverSeconds: Double
-    ) -> (runInference: Bool, resetModel: Bool) {
+    ) -> (runInference: Bool, didJustOpen: Bool, resetModel: Bool) {
         let count = samples.count
         guard count > 0, let base = samples.baseAddress else {
-            return (isOpen, false)
+            return (isOpen, false, false)
         }
 
-        var sumSq: Double = 0
+        var sumSq: Int64 = 0
         for i in 0..<count {
-            let v = Double(base[i]) / 32768.0
-            sumSq += v * v
+            let v = Int64(base[i])
+            sumSq &+= v &* v
         }
-        let rms = sqrt(sumSq / Double(count))
-        let rmsDb = Float(20.0 * log10(max(rms, 1e-6)))
+        let meanSq = Double(sumSq) / (Double(count) * 1_073_741_824.0) // 32768^2
+        let rmsDb = Float(10.0 * log10(max(meanSq, 1e-12)))
         lastRmsDb = rmsDb
 
         // Asymmetric adaptive noise floor: follows drops quickly, drifts upward slowly
@@ -54,10 +55,11 @@ public final class EnergyGate {
 
         let threshold = max(floorDb, noiseFloorDb + marginDb)
         if rmsDb >= threshold {
+            let justOpened = !isOpen
             isOpen = true
             didResetModelSinceClose = false
             samplesUntilClose = Int(max(0.5, hangoverSeconds) * 16000.0)
-            return (true, false)
+            return (true, justOpened, false)
         }
 
         if isOpen {
@@ -66,13 +68,13 @@ public final class EnergyGate {
                 isOpen = false
                 if !didResetModelSinceClose {
                     didResetModelSinceClose = true
-                    return (false, true)
+                    return (false, false, true)
                 }
-                return (false, false)
+                return (false, false, false)
             }
-            return (true, false)
+            return (true, false, false)
         }
 
-        return (false, false)
+        return (false, false, false)
     }
 }

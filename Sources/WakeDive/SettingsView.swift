@@ -95,12 +95,13 @@ struct SettingsView: View {
             .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
         }
         if settings.config.triggerMode == .skydiveShortcut && !controller.hasAccessibilityPermission {
-            HStack(alignment: .top) {
-                Image(systemName: "hand.raised.fill").foregroundStyle(.orange).padding(.top, 1)
+            HStack(alignment: .center, spacing: 8) {
+                DraggableAppIcon(size: 32)
+                    .frame(width: 32, height: 32)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Accessibility needed to send \(settings.config.openSkydiveShortcut.displayString).")
                         .font(.caption)
-                    Text("After an update, remove (−) and re-add Wake Dive in Accessibility if toggling doesn't clear this.")
+                    Text("Click Enable for the drag helper, or remove (−) and drag this icon in.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -145,7 +146,7 @@ struct SettingsView: View {
     }
 
     private var effectiveCutoff: Float {
-        settings.config.cutoffOverride ?? controller.modelDefaultCutoff
+        settings.config.cutoffOverride ?? controller.effectiveDefaultCutoff
     }
 
     private var sensitivityControl: some View {
@@ -284,7 +285,7 @@ struct SettingsView: View {
                 }
                 .padding(.leading, 18)
             }
-            Toggle("Adaptive silence gate (optional)", isOn: $settings.config.energyGateEnabled)
+            Toggle("Skip audio processing in silence (pre-roll)", isOn: $settings.config.energyGateEnabled)
             Toggle("Play subtle chime on wake", isOn: $settings.config.playTriggerChime)
             Toggle("Launch at login", isOn: Binding(
                 get: { settings.launchAtLogin },

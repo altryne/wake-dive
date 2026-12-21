@@ -149,8 +149,8 @@ do {
         }
 
     case "score":
-        guard let modelURL, let dylibURL else {
-            fputs("Error: pass --model and --dylib (or run scripts/fetch_deps.sh)\n", stderr)
+        guard let modelURL else {
+            fputs("Error: pass --model <manifest.json>\n", stderr)
             exit(1)
         }
         let cutoff = flagValue("--cutoff").flatMap(Float.init)
@@ -164,7 +164,7 @@ do {
         let pad = [Int16](repeating: 0, count: padMs * 16)
         let lead = [Int16](repeating: 0, count: 400 * 16)
         let effCutoff = cutoff ?? engine.defaultCutoff
-        print("Model: \(engine.manifest.wakeWord) (\(engine.modelURL.lastPathComponent)) stride=\(engine.info.stride) win=\(engine.slidingWindowSize) cutoff=\(effCutoff)")
+        print("Model: \(engine.manifest.wakeWord) (\(engine.modelURL.lastPathComponent)) backend=\(engine.backendName) stride=\(engine.info.stride) win=\(engine.slidingWindowSize) cutoff=\(effCutoff)")
 
         for path in files {
             engine.reset()
@@ -181,15 +181,33 @@ do {
                     let len = min(chunkSize, buf.count - chunkStart)
                     let slice = UnsafeBufferPointer(start: buf.baseAddress! + chunkStart, count: len)
                     var runInf = true
+                    var didJustOpen = false
                     if useGate {
-                        let g = gate.evaluate(samples: slice, floorDb: -54, marginDb: 5.5, hangoverSeconds: 1.8)
+                        let g = gate.evaluate(samples: slice, floorDb: -58, marginDb: 4.5, hangoverSeconds: 2.0)
                         runInf = g.runInference
-                        if g.resetModel { engine.reset(keepFrontendWarm: true) }
+                        didJustOpen = g.didJustOpen
+                        if g.resetModel { engine.reset(keepFrontendWarm: false) }
                     }
-                    let res = engine.process(samples: slice, cutoff: effCutoff, runInference: runInf)
-                    if res.maxMeanProbability > maxMean { maxMean = res.maxMeanProbability }
-                    if res.lastRawProbability > maxRaw { maxRaw = res.lastRawProbability }
-                    if res.triggered { triggered = true }
+                    if useGate && didJustOpen && chunkStart > 0 {
+                        let preLen = min(chunkStart, 13_600)
+                        let preStart = chunkStart - preLen
+                        let warm = min(preLen, 8_000)
+                        engine.reset(keepFrontendWarm: false)
+                        if warm > 0 {
+                            _ = engine.process(samples: UnsafeBufferPointer(start: buf.baseAddress! + preStart, count: warm), cutoff: effCutoff, runInference: false)
+                        }
+                        if preLen > warm {
+                            let pr = engine.process(samples: UnsafeBufferPointer(start: buf.baseAddress! + preStart + warm, count: preLen - warm), cutoff: effCutoff, runInference: true)
+                            if pr.maxMeanProbability > maxMean { maxMean = pr.maxMeanProbability }
+                            if pr.triggered { triggered = true }
+                        }
+                    }
+                    if runInf {
+                        let res = engine.process(samples: slice, cutoff: effCutoff, runInference: true)
+                        if res.maxMeanProbability > maxMean { maxMean = res.maxMeanProbability }
+                        if res.lastRawProbability > maxRaw { maxRaw = res.lastRawProbability }
+                        if res.triggered { triggered = true }
+                    }
                     chunkStart += len
                 }
             }
@@ -197,12 +215,13 @@ do {
         }
 
     case "bench":
-        guard let modelURL, let dylibURL else {
-            fputs("Error: pass --model and --dylib\n", stderr)
+        guard let modelURL else {
+            fputs("Error: pass --model <manifest.json>\n", stderr)
             exit(1)
         }
         let seconds = flagValue("--seconds").flatMap(Int.init) ?? 300
         let threads = flagValue("--threads").flatMap(Int32.init) ?? 1
+        let frontendOnly = hasFlag("--frontend-only")
         let engine = try MicroWakeWordEngine(manifestURL: modelURL, dylibURL: dylibURL, numThreads: threads)
         // Generate 1 second of pseudo-random speech-level noise
         var oneSec = [Int16](repeating: 0, count: 16000)
@@ -219,17 +238,18 @@ do {
         var totalInf = 0
         for _ in 0..<seconds {
             oneSec.withUnsafeBufferPointer { buf in
-                let res = engine.process(samples: buf, runInference: true)
+                let res = engine.process(samples: buf, runInference: !frontendOnly)
                 totalInf += res.inferencesRun
             }
         }
         let dt = CFAbsoluteTimeGetCurrent() - t0
         let rtf = dt / Double(seconds)
-        print(String(format: "Processed %ds audio (%d inferences) in %.4fs | RTF=%.6f (%.3f%% of 1 core) | threads=%d", seconds, totalInf, dt, rtf, rtf * 100.0, threads))
+        let mode = frontendOnly ? "frontend-only" : engine.backendName
+        print(String(format: "Processed %ds audio (%d inferences) in %.4fs | RTF=%.6f (%.3f%% of 1 core) | backend=%@ | threads=%d", seconds, totalInf, dt, rtf, rtf * 100.0, mode, threads))
 
     case "bench-mic":
-        guard let modelURL, let dylibURL else {
-            fputs("Error: pass --model and --dylib\n", stderr)
+        guard let modelURL else {
+            fputs("Error: pass --model <manifest.json>\n", stderr)
             exit(1)
         }
         let seconds = flagValue("--seconds").flatMap(Double.init) ?? 15.0
@@ -241,18 +261,22 @@ do {
         var totalInferences = 0
         var totalSamples = 0
         var maxMean: Float = 0
+        var lastRms: Float = -90
 
         capture.onPCM16Chunk = { samples in
             totalSamples += samples.count
             var runInf = true
             if useGate {
-                let g = gate.evaluate(samples: samples, floorDb: -54, marginDb: 5.5, hangoverSeconds: 1.8)
+                let g = gate.evaluate(samples: samples, floorDb: -58, marginDb: 4.5, hangoverSeconds: 2.0)
                 runInf = g.runInference
-                if g.resetModel { engine.reset(keepFrontendWarm: true) }
+                lastRms = gate.lastRmsDb
+                if g.resetModel { engine.reset(keepFrontendWarm: false) }
             }
-            let res = engine.process(samples: samples, runInference: runInf)
-            totalInferences += res.inferencesRun
-            if res.maxMeanProbability > maxMean { maxMean = res.maxMeanProbability }
+            if runInf {
+                let res = engine.process(samples: samples, runInference: true)
+                totalInferences += res.inferencesRun
+                if res.maxMeanProbability > maxMean { maxMean = res.maxMeanProbability }
+            }
         }
 
         let dev = try capture.start(policy: .builtInPreferred, specificUID: nil, preferredBufferFrames: bufFrames)
@@ -275,8 +299,8 @@ do {
         let cpuPct = (userS + sysS) / dt * 100.0
         let rssMB = Double(ru1.ru_maxrss) / (1024.0 * 1024.0)
         let hz = Double(stats?.callbackCount ?? 0) / dt
-        print(String(format: "Elapsed=%.2fs | CPU=%.2f%% (user=%.3fs sys=%.3fs) | RSS=%.1f MB | IOProcs=%.1f Hz (actual_buf=%u last=%u dropped=%llu) | pcm16=%d | inferences=%d | max_prob=%.3f",
-                     dt, cpuPct, userS, sysS, rssMB, hz, stats?.actualBufferFrames ?? 0, stats?.lastFrameCount ?? 0, stats?.droppedSamples ?? 0, totalSamples, totalInferences, maxMean))
+        print(String(format: "Elapsed=%.2fs | CPU=%.2f%% (user=%.3fs sys=%.3fs) | RSS=%.1f MB | IOProcs=%.1f Hz (actual_buf=%u last=%u dropped=%llu) | pcm16=%d | inferences=%d | rms=%.1f dB | floor=%.1f dB | max_prob=%.3f | backend=%@",
+                     dt, cpuPct, userS, sysS, rssMB, hz, stats?.actualBufferFrames ?? 0, stats?.lastFrameCount ?? 0, stats?.droppedSamples ?? 0, totalSamples, totalInferences, lastRms, gate.noiseFloorDb, maxMean, engine.backendName))
 
     default:
         usage()

@@ -97,7 +97,10 @@ public final class WakeDiveController: ObservableObject {
 
     // Pre-allocated 2.5 s rolling 16 kHz mono PCM16 ring buffer (80 KB, accessed strictly on processingQueue).
     private static let historyCapacity = 40_000
+    private static let preRollTotalSamples = 13_600  // 0.85 s replayed when silence gate opens
+    private static let preRollWarmupSamples = 8_000  // first 0.50 s warms PCAN/NR; last 0.35 s runs inference
     private var historyBuf = [Int16](repeating: 0, count: WakeDiveController.historyCapacity)
+    private var preRollBuf = [Int16](repeating: 0, count: WakeDiveController.preRollTotalSamples)
     private var historyWriteIdx: Int = 0
     private var historyCount: Int = 0
 
@@ -116,6 +119,15 @@ public final class WakeDiveController: ObservableObject {
     private let peerFlagLock = NSLock()
     private var _peerVerifying = false
     private var _peerLastPeakDb: Float = -90
+    private var _stage2Ready = false
+
+    public var isStage2Active: Bool {
+        settings.config.verifyWithOnDeviceSpeech && hasSpeechPermission && supportsOnDeviceSpeech
+    }
+
+    public var effectiveDefaultCutoff: Float {
+        isStage2Active ? min(modelDefaultCutoff, 0.90) : modelDefaultCutoff
+    }
     private var cooldownUntil: Date = .distantPast
     private var pendingResumeWork: DispatchWorkItem?
     private var pendingRouteWork: DispatchWorkItem?
@@ -220,6 +232,9 @@ public final class WakeDiveController: ObservableObject {
             let sup = SpeechVerifier.supportsOnDevice
             if sup != supportsOnDeviceSpeech { supportsOnDeviceSpeech = sup }
         }
+        peerFlagLock.lock()
+        _stage2Ready = hasSpeechPermission && supportsOnDeviceSpeech
+        peerFlagLock.unlock()
         if reconcileIfMicChanged && micChanged {
             reconcile()
         }
@@ -246,9 +261,9 @@ public final class WakeDiveController: ObservableObject {
     }
 
     public func requestAccessibilityPermission() {
-        _ = SkydiveTrigger.isAccessibilityTrusted(prompt: true)
+        _ = SkydiveTrigger.isAccessibilityTrusted(prompt: false)
         SkydiveTrigger.openAccessibilitySettings()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+        AccessibilityHelperWindowController.shared.show { [weak self] in
             self?.refreshPermissions()
         }
     }
@@ -259,6 +274,7 @@ public final class WakeDiveController: ObservableObject {
             SpeechVerifier.requestAuthorization { [weak self] granted in
                 self?.hasSpeechPermission = granted
                 self?.supportsOnDeviceSpeech = SpeechVerifier.supportsOnDevice
+                self?.refreshPermissions()
             }
         case .denied, .restricted:
             SkydiveTrigger.openSpeechRecognitionSettings()
@@ -343,12 +359,7 @@ public final class WakeDiveController: ObservableObject {
     }
 
     private func loadEngineIfNeeded() {
-        guard let dylibURL = MicroWakeWordEngine.resolveDefaultDylibURL() else {
-            engine = nil
-            modelSummary = "Missing libtensorflowlite_c.dylib"
-            state = .error("libtensorflowlite_c.dylib not found. Run scripts/fetch_deps.sh.")
-            return
-        }
+        let dylibURL = MicroWakeWordEngine.resolveDefaultDylibURL()
         guard let manifestURL = MicroWakeWordEngine.resolveDefaultManifestURL(customPath: settings.config.customModelJSONPath) else {
             engine = nil
             modelSummary = "Missing wake word model"
@@ -368,8 +379,9 @@ public final class WakeDiveController: ObservableObject {
             self.loadedModelPath = manifestURL.path
             self.targetWakePhrase = eng.manifest.wakeWord
             self.modelDefaultCutoff = eng.defaultCutoff
-            self.modelSummary = String(format: "%@ · %d KB INT8", eng.manifest.wakeWord, max(1, bytes / 1024))
-            WakeDiveLog.write("Loaded model: \(eng.manifest.wakeWord) (\(eng.modelURL.lastPathComponent), \(bytes) B, stride=\(eng.info.stride), win=\(eng.slidingWindowSize), cutoff=\(eng.defaultCutoff))")
+            let tag = eng.usingNativeNEON ? "NEON" : "TFLite"
+            self.modelSummary = String(format: "%@ · %d KB INT8 (%@)", eng.manifest.wakeWord, max(1, bytes / 1024), tag)
+            WakeDiveLog.write("Loaded model: \(eng.manifest.wakeWord) (\(eng.modelURL.lastPathComponent), \(bytes) B, backend=\(eng.backendName), stride=\(eng.info.stride), win=\(eng.slidingWindowSize), cutoff=\(eng.defaultCutoff))")
         } catch {
             engine = nil
             modelSummary = "Load error"
@@ -551,11 +563,14 @@ public final class WakeDiveController: ObservableObject {
         let cfg = hotConfig
         configLock.unlock()
 
-        if cfg.verifyWithOnDeviceSpeech {
-            appendHistoryOnWorkerQueue(samples)
-        }
+        peerFlagLock.lock()
+        let stage2Ready = cfg.verifyWithOnDeviceSpeech && _stage2Ready
+        peerFlagLock.unlock()
+
+        let effectiveCutoff: Float? = cfg.cutoffOverride ?? (stage2Ready ? min(engine.defaultCutoff, 0.90) : nil)
 
         var runInf = true
+        var didJustOpen = false
         let rmsDb: Float
         let gateOpen: Bool
         if cfg.energyGateEnabled {
@@ -566,42 +581,90 @@ public final class WakeDiveController: ObservableObject {
                 hangoverSeconds: cfg.energyGateHangoverSeconds
             )
             runInf = g.runInference
+            didJustOpen = g.didJustOpen
             rmsDb = gate.lastRmsDb
             gateOpen = gate.isOpen
             if g.resetModel {
-                engine.reset(keepFrontendWarm: true)
+                engine.reset(keepFrontendWarm: false)
             }
         } else {
             gateOpen = true
             rmsDb = isMeterVisible ? Self.computeRmsDb(samples) : -90
         }
 
-        let res = engine.process(samples: samples, cutoff: cfg.cutoffOverride, runInference: runInf)
+        var preRollMaxMean: Float = 0
+        var preRollTriggered = false
+        if cfg.energyGateEnabled && didJustOpen && historyCount > 0 {
+            // Replay up to 0.85 s captured before this chunk so PCAN warms up cleanly
+            // and the soft leading consonant of "Hey" is never clipped.
+            let nPre = copyHistoryTailOnWorkerQueue(into: &preRollBuf, maxSamples: Self.preRollTotalSamples)
+            engine.reset(keepFrontendWarm: false)
+            let warm = min(nPre, Self.preRollWarmupSamples)
+            preRollBuf.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                if warm > 0 {
+                    _ = engine.process(samples: UnsafeBufferPointer(start: base, count: warm), cutoff: effectiveCutoff, runInference: false)
+                }
+                if nPre > warm {
+                    let pr = engine.process(samples: UnsafeBufferPointer(start: base + warm, count: nPre - warm), cutoff: effectiveCutoff, runInference: true)
+                    preRollMaxMean = pr.maxMeanProbability
+                    preRollTriggered = pr.triggered
+                }
+            }
+        }
+
+        if cfg.verifyWithOnDeviceSpeech || cfg.energyGateEnabled {
+            appendHistoryOnWorkerQueue(samples)
+        }
+
+        var maxProb = preRollMaxMean
+        var triggered = preRollTriggered
+        if runInf {
+            let res = engine.process(samples: samples, cutoff: effectiveCutoff, runInference: true)
+            maxProb = max(maxProb, res.maxMeanProbability)
+            triggered = triggered || res.triggered
+        }
 
         if isMeterVisible {
             let now = CFAbsoluteTimeGetCurrent()
             if now - lastMeterEmit >= 0.10 {
                 lastMeterEmit = now
-                let prob = res.maxMeanProbability
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.isMeterVisible else { return }
                     self.meter.rmsDb = rmsDb
-                    self.meter.probability = prob
+                    self.meter.probability = maxProb
                     self.meter.gateOpen = gateOpen
                 }
             }
         }
 
-        if res.triggered {
+        if triggered {
             engine.reset(keepFrontendWarm: true)
-            let prob = res.maxMeanProbability
             let shouldVerify = cfg.verifyWithOnDeviceSpeech
-            let chunkDb = cfg.verifyWithOnDeviceSpeech ? Self.computePeakRmsDb(history: snapshotHistoryOnWorkerQueue(maxSamples: 19_200)) : Self.computeRmsDb(samples)
+            let chunkDb = (cfg.verifyWithOnDeviceSpeech || cfg.energyGateEnabled) ? Self.computePeakRmsDb(history: snapshotHistoryOnWorkerQueue(maxSamples: 19_200)) : Self.computeRmsDb(samples)
             DispatchQueue.main.async { [weak self] in
                 guard let self, Date() >= self.cooldownUntil, !self.isTriggerInFlight, !self.isVerifyingInFlight else { return }
-                self.handleStage1Detection(probability: prob, shouldVerify: shouldVerify, peakRmsDb: chunkDb)
+                self.handleStage1Detection(probability: maxProb, shouldVerify: shouldVerify, peakRmsDb: chunkDb)
             }
         }
+    }
+
+    private func copyHistoryTailOnWorkerQueue(into out: inout [Int16], maxSamples: Int) -> Int {
+        let count = min(historyCount, min(maxSamples, out.count))
+        guard count > 0 else { return 0 }
+        let cap = Self.historyCapacity
+        let start = (historyWriteIdx - count + cap) % cap
+        let first = min(count, cap - start)
+        historyBuf.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                memcpy(d, s + start, first * MemoryLayout<Int16>.size)
+                if count > first {
+                    memcpy(d + first, s, (count - first) * MemoryLayout<Int16>.size)
+                }
+            }
+        }
+        return count
     }
 
     private func snapshotHistoryOnWorkerQueue(maxSamples: Int) -> [Int16] {

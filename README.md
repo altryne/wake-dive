@@ -5,32 +5,32 @@
 <h1 align="center">Wake Dive</h1>
 
 <p align="center">
-  A tiny (<strong>6.1 MB</strong>) native macOS menu bar app that listens locally for <strong>"Hey Skydive"</strong> and wakes OpenAI Skydive straight into <strong>voice mode</strong>.
+  A tiny (<strong>2.6 MB</strong>) native macOS menu bar app that listens locally for <strong>"Hey Skydive"</strong> and wakes OpenAI Skydive straight into <strong>voice mode</strong>.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0D5BFF?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/model-60.9%20KB%20INT8-1AB2FF?style=flat-square" alt="60.9 KB INT8 model">
-  <img src="https://img.shields.io/badge/engine%20CPU-0.033%25%20of%201%20core-0A8F5B?style=flat-square" alt="0.033% CPU">
+  <img src="https://img.shields.io/badge/engine%20CPU-0.020%25%20of%201%20core-0A8F5B?style=flat-square" alt="0.020% CPU">
   <img src="https://img.shields.io/badge/license-Apache--2.0-555555?style=flat-square" alt="Apache-2.0">
 </p>
 
-No Python, no Electron, and no cloud calls. Everything stays on-device and is built to leave virtually no dent in your battery.
+No Python, no Electron, no TFLite runtime, and no cloud calls. Everything runs natively on Apple Silicon and is built to leave virtually no dent in your battery.
 
 ## Built for efficiency
 
 | Metric | Result (Apple M3 Max, macOS 26.7) |
 |---|---|
 | Wake-word model | **60.9 KB** INT8 (`26,049` params, fits in L1 cache) |
-| App bundle | **6.1 MB** native Swift + C++ |
-| Wake-word engine alone (P-core / E-core) | **0.033%** P-core (`300 s` in `0.100 s`, 2,994× RT) · **0.193%** E-core |
-| Live mic (`4096`-frame buffer, 10 s, ungated) | **0.28% of 1 core**, `11.7 Hz` wakeups, `21.1 MB` RSS (`wakedive-cli`) |
+| App bundle | **2.6 MB** native Swift + C++ (zero third-party runtime dylibs) |
+| Wake-word engine alone (P-core / E-core) | **0.020%** P-core (`300 s` in `0.060 s`, 5,017× RT) · **0.088%** E-core |
+| Live mic (`4096`-frame buffer, 10 s, ungated) | **0.25% of 1 core** (`0.15%` user + `0.10%` kernel), `11.7 Hz` wakeups, `19.7 MB` RSS (`wakedive-cli`) |
 | Live mic (`512`-frame macOS default, reference model) | `0.92%` of 1 core, `93.7 Hz` wakeups |
 
 Why it stays so light:
 
 - **8× fewer audio wakeups + Accelerate DSP:** Reads straight from CoreAudio in `~85 ms` bursts (`4096` frames / `11.7 Hz` at 48 kHz, scaled down to `1024` frames on 16 kHz USB mics to avoid extra lag), running `vDSP_desamp` resampling, `vDSP_fft_zrip` spectrogram FFTs, and hardware `sqrt` with a lock-free ring buffer.
-- **Single-threaded on efficiency cores:** Runs `libtensorflowlite_c` on 1 thread with no background threadpool, scheduled on a `.utility` queue. Because continuous inference is so light, the optional silence gate defaults to off so quiet wakes are never clipped.
+- **Direct ARM64 NEON engine:** Parses the `60.9 KB` `MixedNet` `.tflite` FlatBuffer straight into a zero-dependency C++ `vdotq_s32` streaming kernel with mirrored ring buffers — no TFLite interpreter overhead, no per-invoke allocations, and instant resets. Runs single-threaded on an efficiency core (`.utility` queue); an optional silence gate with an `0.85 s` pre-roll buffer skips FFT and inference entirely during quiet rooms.
 - **Zero-idle optional double-check:** Keeps a tiny `80 KB` rolling audio buffer and only invokes Apple's on-device `SFSpeechRecognizer` *after* the `60.9 KB` model triggers (`0%` idle CPU) to reject stray false wakes.
 - **Zero idle UI or polling:** No Dock icon, no background timers, and the live level meter only updates while the popover is open.
 - **Closes the mic when not in use:** Listens to CoreAudio and display/session events (zero polling) to drop to `0%` audio CPU while Skydive or another mic app (Zoom, calls, etc. — with a one-click **Ignore** for pre-warmed dictation apps) is active, during Mac sleep, or whenever your display is off/locked or switched away.
@@ -45,10 +45,11 @@ Requires **macOS 14.0+ (Apple Silicon)** and Xcode Command Line Tools (`swift`).
 git clone https://github.com/altryne/wake-dive.git
 cd wake-dive
 
-./scripts/fetch_deps.sh
 ./scripts/build_app.sh --install
 open /Applications/WakeDive.app
 ```
+
+*(Only pass `BUNDLE_TFLITE=1` if you want to bundle `libtensorflowlite_c.dylib` for a custom non-MixedNet `.tflite` model. To keep macOS Accessibility approved across rebuilds, sign with your Apple Developer identity: `CODESIGN_ID="…" CODESIGN_KEYCHAIN=~/Library/Keychains/login.keychain-db ./scripts/build_app.sh --install`.)*
 
 On first launch, allow **Microphone** access, then click **Enable** for **Accessibility** in the Wake Dive popover so it can wake Skydive and switch it directly into voice mode (via Accessibility or a PID-targeted `⌘D`, so shortcuts never leak into your browser). You can also enable the optional on-device **Speech Recognition** double-check from the popover, customize shortcuts, switch to an Apple Shortcut or shell command, tune sensitivity, or load a different `microWakeWord` v2 model.
 

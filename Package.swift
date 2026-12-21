@@ -17,6 +17,7 @@ let package = Package(
             path: "Vendor/CMicroFrontend",
             sources: [
                 "src/micro_frontend_wrapper.cc",
+                "src/mixednet_neon.cc",
                 "src/fft_vdsp.cc",
                 "src/tensorflow/lite/experimental/microfrontend/lib/filterbank.cc",
                 "src/tensorflow/lite/experimental/microfrontend/lib/filterbank_util.cc",

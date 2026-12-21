@@ -96,11 +96,10 @@ final class WakeDiveCoreTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let manifest = root.appendingPathComponent("Models/hey_skydive.json")
-        let dylib = root.appendingPathComponent("Vendor/lib/libtensorflowlite_c.dylib")
         try XCTSkipUnless(FileManager.default.fileExists(atPath: manifest.path), "Model manifest missing")
-        try XCTSkipUnless(FileManager.default.fileExists(atPath: dylib.path), "TFLite dylib not fetched")
 
-        let engine = try MicroWakeWordEngine(manifestURL: manifest, dylibURL: dylib, numThreads: 1)
+        let engine = try MicroWakeWordEngine(manifestURL: manifest, dylibURL: nil, numThreads: 1)
+        XCTAssertTrue(engine.usingNativeNEON, "Expected bundled MixedNet model to use native NEON backend")
         XCTAssertEqual(engine.manifest.wakeWord, "Hey Skydive")
         XCTAssertEqual(engine.info.feature_size, 40)
 
@@ -110,6 +109,40 @@ final class WakeDiveCoreTests: XCTestCase {
             XCTAssertFalse(res.triggered)
             XCTAssertLessThan(res.maxMeanProbability, 0.2)
         }
+    }
+
+    func testNativeNEONMatchesTFLiteInterpreter() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let manifest = root.appendingPathComponent("Models/hey_skydive.json")
+        let dylib = root.appendingPathComponent("Vendor/lib/libtensorflowlite_c.dylib")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: manifest.path), "Model manifest missing")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: dylib.path), "TFLite dylib not present for parity check")
+
+        let neon = try MicroWakeWordEngine(manifestURL: manifest, dylibURL: nil, numThreads: 1)
+        setenv("WAKEDIVE_FORCE_TFLITE", "1", 1)
+        defer { unsetenv("WAKEDIVE_FORCE_TFLITE") }
+        let tflite = try MicroWakeWordEngine(manifestURL: manifest, dylibURL: dylib, numThreads: 1)
+        XCTAssertTrue(neon.usingNativeNEON)
+        XCTAssertFalse(tflite.usingNativeNEON)
+
+        var state: UInt32 = 0xCAFEBABE
+        var maxDiff: Float = 0
+        for step in 0..<80 {
+            var chunk = [Int16](repeating: 0, count: 480)
+            for i in 0..<480 {
+                state = state &* 1664525 &+ 1013904223
+                let tone = sin(Double(step * 480 + i) * 0.14) * 6000.0
+                let noise = Double(Int32(bitPattern: state) >> 20)
+                chunk[i] = Int16(max(-32768.0, min(32767.0, tone + noise)))
+            }
+            let r1 = chunk.withUnsafeBufferPointer { neon.process(samples: $0) }
+            let r2 = chunk.withUnsafeBufferPointer { tflite.process(samples: $0) }
+            maxDiff = max(maxDiff, abs(r1.lastRawProbability - r2.lastRawProbability))
+        }
+        XCTAssertLessThanOrEqual(maxDiff, 0.008, "NEON MixedNet diverged from TFLite by \(maxDiff)")
     }
 
     func testSpeechVerifierMatchesWakePhrase() {

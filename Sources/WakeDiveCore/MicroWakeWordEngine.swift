@@ -70,9 +70,11 @@ public final class MicroWakeWordEngine {
 
     public var slidingWindowSize: Int { manifest.micro.slidingWindowSize }
     public var defaultCutoff: Float { manifest.micro.probabilityCutoff }
+    public var usingNativeNEON: Bool { info.using_native_neon != 0 }
+    public var backendName: String { usingNativeNEON ? "neon-mixednet" : "tflite" }
 
-    public init(manifestURL: URL, dylibURL: URL, numThreads: Int32 = 1) throws {
-        guard FileManager.default.fileExists(atPath: dylibURL.path) else {
+    public init(manifestURL: URL, dylibURL: URL?, numThreads: Int32 = 1) throws {
+        if let dylibURL, !FileManager.default.fileExists(atPath: dylibURL.path) {
             throw MicroWakeWordError.missingDylib(dylibURL.path)
         }
         let data: Data
@@ -93,7 +95,7 @@ public final class MicroWakeWordEngine {
         self.modelURL = modelURL
 
         var errBuf = [CChar](repeating: 0, count: 512)
-        guard let ctx = wd_mww_create(dylibURL.path, modelURL.path, numThreads, &errBuf, errBuf.count) else {
+        guard let ctx = wd_mww_create(dylibURL?.path, modelURL.path, numThreads, &errBuf, errBuf.count) else {
             let msg = String(cString: errBuf)
             throw MicroWakeWordError.initFailed(msg)
         }
