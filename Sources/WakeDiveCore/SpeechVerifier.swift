@@ -67,19 +67,22 @@ public final class SpeechVerifier {
         guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false) else {
             return .unavailable(reason: "Failed to build audio format")
         }
-        // Append 0.30 s of trailing silence so Apple's ASR flushes the final word promptly.
-        let padSamples = 4800
-        let total = pcm16.count + padSamples
+        // Keep only the trailing 1.6 s ("Hey Skydive" + tail) plus 0.25 s silence so
+        // on-device ASR finishes faster without scanning older conversational audio.
+        let maxTailSamples = 25_600
+        let slice = pcm16.count > maxTailSamples ? Array(pcm16.suffix(maxTailSamples)) : pcm16
+        let padSamples = 4000
+        let total = slice.count + padSamples
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(total)),
               let dst = buffer.floatChannelData?[0] else {
             return .unavailable(reason: "Failed to allocate PCM buffer")
         }
         buffer.frameLength = AVAudioFrameCount(total)
         let scale: Float = 1.0 / 32768.0
-        for i in 0..<pcm16.count {
-            dst[i] = Float(pcm16[i]) * scale
+        for i in 0..<slice.count {
+            dst[i] = Float(slice[i]) * scale
         }
-        for i in pcm16.count..<total {
+        for i in slice.count..<total {
             dst[i] = 0
         }
 

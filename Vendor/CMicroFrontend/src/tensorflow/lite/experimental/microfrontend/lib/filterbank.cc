@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/lite/experimental/microfrontend/lib/filterbank.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "tensorflow/lite/experimental/microfrontend/lib/bits.h"
@@ -67,6 +68,15 @@ static uint16_t Sqrt32(uint32_t num) {
   if (num == 0) {
     return 0;
   }
+#if defined(__APPLE__)
+  uint64_t r = static_cast<uint64_t>(sqrt(static_cast<double>(num)));
+  while ((r + 1) * (r + 1) <= num) ++r;
+  while (r * r > num) --r;
+  if ((num - r * r) > r && r < 0xFFFFULL) {
+    ++r;
+  }
+  return static_cast<uint16_t>(r > 0xFFFFULL ? 0xFFFFULL : r);
+#else
   uint32_t res = 0;
   int max_bit_number = 32 - MostSignificantBit32(num);
   max_bit_number |= 1;
@@ -86,6 +96,7 @@ static uint16_t Sqrt32(uint32_t num) {
     ++res;
   }
   return res;
+#endif
 }
 
 static uint32_t Sqrt64(uint64_t num) {
@@ -95,6 +106,16 @@ static uint32_t Sqrt64(uint64_t num) {
   if ((num >> 32) == 0) {
     return Sqrt32((uint32_t)num);
   }
+#if defined(__APPLE__)
+  uint64_t r = static_cast<uint64_t>(sqrt(static_cast<double>(num)));
+  if (r > 0xFFFFFFFFULL) r = 0xFFFFFFFFULL;
+  while (r < 0xFFFFFFFFULL && (r + 1) * (r + 1) <= num) ++r;
+  while (r * r > num) --r;
+  if ((num - r * r) > r && r < 0xFFFFFFFFULL) {
+    ++r;
+  }
+  return static_cast<uint32_t>(r);
+#else
   uint64_t res = 0;
   int max_bit_number = 64 - MostSignificantBit64(num);
   max_bit_number |= 1;
@@ -114,6 +135,7 @@ static uint32_t Sqrt64(uint64_t num) {
     ++res;
   }
   return res;
+#endif
 }
 
 uint32_t* FilterbankSqrt(struct FilterbankState* state, int scale_down_shift) {

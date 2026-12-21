@@ -19,6 +19,7 @@ public final class CoreAudioMonitor {
         "com.apple.CoreSpeech",
         "com.apple.corespeechd",
         "com.apple.accessibility.heard",
+        "com.openai.codex.system-audio-spectrum",
     ]
 
     private let queue = DispatchQueue(label: "com.altryne.wakedive.coreaudio-monitor", qos: .utility)

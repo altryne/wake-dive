@@ -40,10 +40,17 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Wake Dive")
                     .font(.headline)
-                Text(statusSubtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(statusSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if case .pausedForOtherApp(_, let bundleID) = controller.state {
+                        Button("Ignore") { controller.ignoreMicApp(bundleID) }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                    }
+                }
             }
             Spacer()
             Toggle("", isOn: $settings.config.enabled)
@@ -249,7 +256,34 @@ struct SettingsView: View {
             Toggle("Double-check phrase on-device", isOn: $settings.config.verifyWithOnDeviceSpeech)
             Toggle("Pause while Skydive is listening", isOn: $settings.config.pauseDuringSkydive)
             Toggle("Pause when another app uses mic", isOn: $settings.config.pauseDuringOtherMicApps)
+            if !settings.config.ignoredMicBundleIDs.isEmpty {
+                HStack {
+                    Text("Ignored mic apps (\(settings.config.ignoredMicBundleIDs.count))")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reset") { controller.clearIgnoredMicApps() }
+                        .buttonStyle(.link)
+                }
+                .padding(.leading, 18)
+            }
             Toggle("Pause when display is off or locked", isOn: $settings.config.pauseWhenDisplayOff)
+            Toggle("Coordinate across Macs on LAN", isOn: $settings.config.coordinateAcrossMacs)
+            if settings.config.coordinateAcrossMacs {
+                HStack {
+                    Text("Active input window")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("", selection: $settings.config.activeInputWindowMinutes) {
+                        Text("5 min").tag(5)
+                        Text("15 min").tag(15)
+                        Text("30 min").tag(30)
+                        Text("60 min").tag(60)
+                    }
+                    .labelsHidden()
+                    .frame(width: 96)
+                }
+                .padding(.leading, 18)
+            }
             Toggle("Adaptive silence gate (optional)", isOn: $settings.config.energyGateEnabled)
             Toggle("Play subtle chime on wake", isOn: $settings.config.playTriggerChime)
             Toggle("Launch at login", isOn: Binding(
@@ -260,9 +294,9 @@ struct SettingsView: View {
                 Text("Audio buffer")
                 Spacer()
                 Picker("", selection: $settings.config.bufferFrames) {
-                    Text("4096 frames (lowest power)").tag(UInt32(4096))
-                    Text("2048 frames").tag(UInt32(2048))
-                    Text("1024 frames (lowest latency)").tag(UInt32(1024))
+                    Text("~85 ms (lowest power)").tag(UInt32(4096))
+                    Text("~43 ms (balanced)").tag(UInt32(2048))
+                    Text("~21 ms (lowest latency)").tag(UInt32(1024))
                 }
                 .labelsHidden()
                 .frame(width: 190)

@@ -17,15 +17,11 @@ let package = Package(
             path: "Vendor/CMicroFrontend",
             sources: [
                 "src/micro_frontend_wrapper.cc",
-                "src/kissfft/kiss_fft.cc",
-                "src/kissfft/tools/kiss_fftr.cc",
-                "src/tensorflow/lite/experimental/microfrontend/lib/fft.cc",
-                "src/tensorflow/lite/experimental/microfrontend/lib/fft_util.cc",
+                "src/fft_vdsp.cc",
                 "src/tensorflow/lite/experimental/microfrontend/lib/filterbank.cc",
                 "src/tensorflow/lite/experimental/microfrontend/lib/filterbank_util.cc",
                 "src/tensorflow/lite/experimental/microfrontend/lib/frontend.cc",
                 "src/tensorflow/lite/experimental/microfrontend/lib/frontend_util.cc",
-                "src/tensorflow/lite/experimental/microfrontend/lib/kiss_fft_int16.cc",
                 "src/tensorflow/lite/experimental/microfrontend/lib/log_lut.cc",
                 "src/tensorflow/lite/experimental/microfrontend/lib/log_scale.cc",
                 "src/tensorflow/lite/experimental/microfrontend/lib/log_scale_util.cc",
@@ -38,10 +34,11 @@ let package = Package(
             ],
             publicHeadersPath: "include",
             cxxSettings: [
-                .define("FIXED_POINT", to: "16"),
                 .headerSearchPath("src"),
-                .headerSearchPath("src/kissfft"),
                 .unsafeFlags(["-O3", "-Wno-unused-variable", "-Wno-sign-compare", "-Wno-deprecated-declarations", "-Wno-shorten-64-to-32"]),
+            ],
+            linkerSettings: [
+                .linkedFramework("Accelerate"),
             ]
         ),
         .target(
@@ -55,6 +52,7 @@ let package = Package(
                 .linkedFramework("Accelerate"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
+                .linkedFramework("IOKit"),
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("Speech"),
             ]

@@ -83,7 +83,7 @@ public struct KeyCombo: Codable, Equatable {
 }
 
 public struct WakeDiveConfig: Codable, Equatable {
-    public static let currentVersion = 3
+    public static let currentVersion = 4
 
     public var configVersion: Int = WakeDiveConfig.currentVersion
     public var enabled: Bool = true
@@ -106,7 +106,10 @@ public struct WakeDiveConfig: Codable, Equatable {
 
     public var pauseDuringSkydive: Bool = true
     public var pauseDuringOtherMicApps: Bool = true
+    public var ignoredMicBundleIDs: [String] = []
     public var pauseWhenDisplayOff: Bool = true
+    public var coordinateAcrossMacs: Bool = true
+    public var activeInputWindowMinutes: Int = 30
     public var resumeDelaySeconds: Double = 0.7
     public var cooldownSeconds: Double = 2.5
 
@@ -137,7 +140,10 @@ public struct WakeDiveConfig: Codable, Equatable {
         self.energyGateHangoverSeconds = try c.decodeIfPresent(Double.self, forKey: .energyGateHangoverSeconds) ?? 1.8
         self.pauseDuringSkydive = try c.decodeIfPresent(Bool.self, forKey: .pauseDuringSkydive) ?? true
         self.pauseDuringOtherMicApps = try c.decodeIfPresent(Bool.self, forKey: .pauseDuringOtherMicApps) ?? true
+        self.ignoredMicBundleIDs = try c.decodeIfPresent([String].self, forKey: .ignoredMicBundleIDs) ?? []
         self.pauseWhenDisplayOff = try c.decodeIfPresent(Bool.self, forKey: .pauseWhenDisplayOff) ?? true
+        self.coordinateAcrossMacs = try c.decodeIfPresent(Bool.self, forKey: .coordinateAcrossMacs) ?? true
+        self.activeInputWindowMinutes = max(1, try c.decodeIfPresent(Int.self, forKey: .activeInputWindowMinutes) ?? 30)
         self.resumeDelaySeconds = try c.decodeIfPresent(Double.self, forKey: .resumeDelaySeconds) ?? 0.7
         self.cooldownSeconds = try c.decodeIfPresent(Double.self, forKey: .cooldownSeconds) ?? 2.5
         self.triggerMode = try c.decodeIfPresent(TriggerActionMode.self, forKey: .triggerMode) ?? .skydiveShortcut
@@ -162,6 +168,10 @@ public struct WakeDiveConfig: Codable, Equatable {
         }
         if savedVersion < 3 {
             self.pauseWhenDisplayOff = true
+        }
+        if savedVersion < 4 {
+            self.coordinateAcrossMacs = true
+            self.activeInputWindowMinutes = 30
         }
         self.configVersion = WakeDiveConfig.currentVersion
     }

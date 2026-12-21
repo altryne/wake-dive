@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import AudioToolbox
 import CMicroFrontend
@@ -174,6 +175,7 @@ public final class AudioCapture {
         return fir48to16.map { $0 / s }
     }()
     private var decimBuf = [Float](repeating: 0, count: 32768)
+    private var decimOutF = [Float](repeating: 0, count: 16384)
     private var decimCount: Int = 0
 
     // Fallback AVAudioConverter for non-16k / non-48k sample rates (e.g. 44.1 / 96 kHz)
@@ -274,8 +276,17 @@ public final class AudioCapture {
             st = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &devID, UInt32(MemoryLayout<AudioDeviceID>.size))
             guard st == noErr else { throw AudioCaptureError.coreAudio("CurrentDevice", st) }
 
-            // Request a large buffer frame size (default 4096 = 11.7 Hz at 48 kHz) to minimize IOProc wakeups.
-            let clampedFrames = Self.clampBufferFrames(preferredBufferFrames, for: device.id)
+            var hwFormat = AudioStreamBasicDescription()
+            var hwSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            st = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hwFormat, &hwSize)
+            guard st == noErr else { throw AudioCaptureError.coreAudio("GetStreamFormat", st) }
+
+            let nativeRate = hwFormat.mSampleRate > 0 ? hwFormat.mSampleRate : device.sampleRate
+
+            // Scale buffer by sample rate so latency stays ~85 ms on both 48 kHz and 16 kHz mics
+            // (instead of 256 ms on 16 kHz USB webcams), clamped to the hardware-supported range.
+            let scaledFrames = Self.scaledBufferFrames(preferredAt48k: preferredBufferFrames, sampleRate: nativeRate)
+            let clampedFrames = Self.clampBufferFrames(scaledFrames, for: device.id)
             var reqFrames = clampedFrames
             _ = AudioUnitSetProperty(unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, &reqFrames, UInt32(MemoryLayout<UInt32>.size))
 
@@ -286,13 +297,6 @@ public final class AudioCapture {
             let maxFrames: UInt32 = max(8192, actualFrames * 2)
             var maxFramesVar = maxFrames
             _ = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFramesVar, UInt32(MemoryLayout<UInt32>.size))
-
-            var hwFormat = AudioStreamBasicDescription()
-            var hwSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-            st = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hwFormat, &hwSize)
-            guard st == noErr else { throw AudioCaptureError.coreAudio("GetStreamFormat", st) }
-
-            let nativeRate = hwFormat.mSampleRate > 0 ? hwFormat.mSampleRate : device.sampleRate
             var clientChannels: UInt32 = 1
             var clientFormat = AudioStreamBasicDescription(
                 mSampleRate: nativeRate,
@@ -447,30 +451,36 @@ public final class AudioCapture {
         if decimCount + count > decimBuf.count {
             decimBuf.append(contentsOf: repeatElement(0, count: decimCount + count - decimBuf.count + 4096))
         }
-        for i in 0..<count {
-            decimBuf[decimCount + i] = Float(rawDrainBuf[i])
+        rawDrainBuf.withUnsafeBufferPointer { src in
+            decimBuf.withUnsafeMutableBufferPointer { dst in
+                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                vDSP_vflt16(s, 1, d + decimCount, 1, vDSP_Length(count))
+            }
         }
         decimCount += count
 
         guard decimCount >= taps else { return }
         let outCount = (decimCount - taps) / 3 + 1
+        if decimOutF.count < outCount {
+            decimOutF = [Float](repeating: 0, count: outCount)
+        }
         if pcm16OutBuf.count < outCount {
             pcm16OutBuf = [Int16](repeating: 0, count: outCount)
         }
 
-        let coeffs = Self.fir48to16Norm
-        for k in 0..<outCount {
-            let base = k * 3
-            var acc: Float = 0
-            for j in 0..<taps {
-                acc += decimBuf[base + j] * coeffs[j]
-            }
-            if acc >= 32767.0 {
-                pcm16OutBuf[k] = Int16.max
-            } else if acc <= -32768.0 {
-                pcm16OutBuf[k] = Int16.min
-            } else {
-                pcm16OutBuf[k] = Int16(acc)
+        var lo: Float = -32768.0
+        var hi: Float = 32767.0
+        decimBuf.withUnsafeBufferPointer { src in
+            decimOutF.withUnsafeMutableBufferPointer { tmp in
+                pcm16OutBuf.withUnsafeMutableBufferPointer { out in
+                    Self.fir48to16Norm.withUnsafeBufferPointer { coeffs in
+                        guard let s = src.baseAddress, let t = tmp.baseAddress,
+                              let o = out.baseAddress, let c = coeffs.baseAddress else { return }
+                        vDSP_desamp(s, 3, c, t, vDSP_Length(outCount), vDSP_Length(taps))
+                        vDSP_vclip(t, 1, &lo, &hi, t, 1, vDSP_Length(outCount))
+                        vDSP_vfixr16(t, 1, o, 1, vDSP_Length(outCount))
+                    }
+                }
             }
         }
 
@@ -655,6 +665,13 @@ public final class AudioCapture {
         var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &cfStr) == noErr else { return nil }
         return cfStr?.takeRetainedValue() as String?
+    }
+
+    public static func scaledBufferFrames(preferredAt48k: UInt32, sampleRate: Double) -> UInt32 {
+        guard preferredAt48k > 0, sampleRate > 0 else { return max(256, preferredAt48k) }
+        let target = Double(preferredAt48k) * (sampleRate / 48000.0)
+        let exp = max(8.0, min(14.0, log2(max(256.0, target)).rounded()))
+        return UInt32(1 << Int(exp))
     }
 
     private static func clampBufferFrames(_ desired: UInt32, for deviceID: AudioDeviceID) -> UInt32 {

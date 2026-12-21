@@ -15,6 +15,21 @@ if [ ! -s "$ROOT/Vendor/lib/libtensorflowlite_c.dylib" ]; then
   "$ROOT/scripts/fetch_deps.sh"
 fi
 
+# On Command-Line-Tools-only macOS 27+ hosts (no Xcode), MacOSX27*.sdk declares SwiftUI.State
+# as an external macro whose SwiftUIMacros plugin isn't bundled with CLT. Fall back cleanly to
+# the newest CLT-bundled MacOSX26*.sdk when SDKROOT isn't explicitly set.
+if [ -z "${SDKROOT:-}" ]; then
+  CLT_SDKS="/Library/Developer/CommandLineTools/SDKs"
+  ACTIVE_SDK="$(xcrun --show-sdk-path 2>/dev/null || true)"
+  if [[ "$ACTIVE_SDK" == "$CLT_SDKS"/MacOSX27*.sdk ]] && [ ! -f "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]; then
+    FALLBACK_SDK="$(ls -d "$CLT_SDKS"/MacOSX26*.sdk 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [ -n "$FALLBACK_SDK" ]; then
+      echo "CLT-only macOS 27 SDK lacks SwiftUIMacros; using $FALLBACK_SDK"
+      export SDKROOT="$FALLBACK_SDK"
+    fi
+  fi
+fi
+
 echo "Building release Swift binaries..."
 # Build each product separately — SwiftPM treats --product as single-valued!
 swift build -c release --product WakeDive
@@ -96,6 +111,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <string>Wake Dive listens locally for the "Hey Skydive" wake word to open Skydive in voice mode. Audio never leaves your Mac.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>Wake Dive optionally double-checks detected wake words using Apple's on-device speech recognition to eliminate false triggers. Audio never leaves your Mac.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Wake Dive checks for other Macs running Wake Dive on your local network so only one opens Skydive when multiple displays are awake.</string>
 </dict>
 </plist>
 PLIST

@@ -217,7 +217,21 @@ public enum SkydiveTrigger {
         // so we don't prematurely toggle it back to typing.
         let currentInput = readLauncherInput() ?? launcherInput
         let initialWait = (currentInput == "typing") ? 0.45 : max(2.2, config.voiceVerifyTimeoutSeconds)
-        if await waitForSkydiveMic(timeoutSeconds: initialWait) {
+        if currentInput != "typing" {
+            // Fast path: check early for mic or active voice-input UI (e.g. when macOS routes
+            // capture via replayd/ScreenCaptureKit instead of com.openai.sky.dive).
+            if await waitForSkydiveMic(timeoutSeconds: 0.9) {
+                return .triggeredVoiceConfirmed
+            }
+            let buttons = inspectAXButtons(pid: pid)
+            if Self.isVoiceUIAlreadyActive(buttonSummaries: buttons.map(\.summary)) {
+                WakeDiveLog.write("Skydive voice UI already active (AX buttons confirm voice input)")
+                return .triggeredVoiceConfirmed
+            }
+            if await waitForSkydiveMic(timeoutSeconds: max(0.3, initialWait - 0.9)) {
+                return .triggeredVoiceConfirmed
+            }
+        } else if await waitForSkydiveMic(timeoutSeconds: initialWait) {
             return .triggeredVoiceConfirmed
         }
 
@@ -238,9 +252,26 @@ public enum SkydiveTrigger {
         let pid = app.processIdentifier
         guard !visibleWindows(pid: pid).isEmpty else { return false }
 
-        if let pressedLabel = tryPressVoiceButtonAX(pid: pid) {
+        let buttons = inspectAXButtons(pid: pid)
+        if !buttons.isEmpty {
+            WakeDiveLog.write("Skydive AX buttons: \(buttons.map(\.summary).prefix(16).joined(separator: "; "))")
+        }
+        if Self.isVoiceUIAlreadyActive(buttonSummaries: buttons.map(\.summary)) {
+            WakeDiveLog.write("Skydive voice UI already active; skipping button press and ⌘D")
+            return true
+        }
+
+        if let pressedLabel = tryPressVoiceButtonAX(buttons: buttons) {
             WakeDiveLog.write("Pressed Skydive AX voice button: \(pressedLabel)")
-            if await waitForSkydiveMic(timeoutSeconds: max(1.8, config.voiceVerifyTimeoutSeconds)) {
+            if await waitForSkydiveMic(timeoutSeconds: 1.0) {
+                return true
+            }
+            let afterButtons = inspectAXButtons(pid: pid)
+            if Self.isVoiceUIAlreadyActive(buttonSummaries: afterButtons.map(\.summary)) {
+                WakeDiveLog.write("Skydive voice UI confirmed active after pressing \(pressedLabel)")
+                return true
+            }
+            if await waitForSkydiveMic(timeoutSeconds: max(0.8, config.voiceVerifyTimeoutSeconds - 1.0)) {
                 return true
             }
         }
@@ -305,25 +336,44 @@ public enum SkydiveTrigger {
         return results
     }
 
-    private static func tryPressVoiceButtonAX(pid: pid_t) -> String? {
-        let buttons = inspectAXButtons(pid: pid)
-        if !buttons.isEmpty {
-            WakeDiveLog.write("Skydive AX buttons: \(buttons.map(\.summary).prefix(16).joined(separator: "; "))")
+    /// Returns true when Skydive's overlay is already showing its active voice input bar
+    /// (e.g. "Expand voice input" without a dormant "Speak to Skydive" button).
+    public static func isVoiceUIAlreadyActive(buttonSummaries: [String]) -> Bool {
+        let lowers = buttonSummaries.map { $0.lowercased() }
+        let hasSpeakPrompt = lowers.contains { $0.contains("speak to skydive") || $0.contains("start listening") || $0.contains("unmute") }
+        if hasSpeakPrompt { return false }
+        return lowers.contains { $0.contains("expand voice input") || $0.contains("collapse voice input") }
+    }
+
+    private static func tryPressVoiceButtonAX(buttons: [(element: AXUIElement, summary: String)]) -> String? {
+        let preferred = ["speak to skydive", "start listening", "unmute"]
+        let positive = ["voice", "microphone", "speak", "talk", "dictat"]
+        let negative = ["mute", "stop", "close", "dismiss", "cancel", "end", "typing", "type", "keyboard", "settings", "prefer", "more", "menu", "share", "screen", "expand", "collapse", "shrink", "minimize"]
+
+        func isEligible(_ el: AXUIElement, _ summary: String) -> Bool {
+            let lower = summary.lowercased()
+            let sanitized = lower.replacingOccurrences(of: "unmute", with: "enableaudio")
+            if negative.contains(where: { sanitized.contains($0) }) { return false }
+            var enabledRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &enabledRef) == .success,
+               let enabled = enabledRef as? Bool, !enabled {
+                return false
+            }
+            return true
         }
-        let positive = ["voice", "microphone", "unmute", "speak", "talk", "start listening", "dictat"]
-        let negative = ["mute", "stop", "close", "dismiss", "cancel", "end", "typing", "type", "keyboard", "settings", "prefer", "more", "menu", "share", "screen"]
+
         for (el, summary) in buttons {
             let lower = summary.lowercased()
-            // Avoid matching "unmute" as "mute", and require word boundaries for "mic" (not "dynamic").
-            let sanitized = lower.replacingOccurrences(of: "unmute", with: "enableaudio")
-            if negative.contains(where: { sanitized.contains($0) }) { continue }
-            let isMicWord = lower.range(of: #"\bmic\b"#, options: .regularExpression) != nil
-            if isMicWord || positive.contains(where: { lower.contains($0) }) {
-                var enabledRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &enabledRef) == .success,
-                   let enabled = enabledRef as? Bool, !enabled {
-                    continue
+            if preferred.contains(where: { lower.contains($0) }) && isEligible(el, summary) {
+                if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
+                    return summary
                 }
+            }
+        }
+        for (el, summary) in buttons {
+            let lower = summary.lowercased()
+            let isMicWord = lower.range(of: #"\bmic\b"#, options: .regularExpression) != nil
+            if (isMicWord || positive.contains(where: { lower.contains($0) })) && isEligible(el, summary) {
                 if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
                     return summary
                 }

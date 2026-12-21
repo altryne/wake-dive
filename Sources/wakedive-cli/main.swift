@@ -46,6 +46,7 @@ func usage() {
       wakedive-cli bench-mic --model <manifest.json> [--dylib <path>] [--seconds <int>] [--buffer <frames>] [--no-gate]
       wakedive-cli trigger-status
       wakedive-cli inspect-skydive
+      wakedive-cli probe-peers
     """
     FileHandle.standardError.write(Data(text.utf8))
 }
@@ -100,9 +101,32 @@ do {
         print("Accessibility trusted:", SkydiveTrigger.isAccessibilityTrusted(prompt: false))
         print("Speech authorized:", SpeechVerifier.isAuthorized, "supportsOnDevice:", SpeechVerifier.supportsOnDevice)
         print("Display:", DisplayMonitor.snapshot().summary)
+        if let idle = SystemIdle.secondsSinceLastInput() {
+            print(String(format: "Idle: %.1fs (%.1f min)", idle, idle / 60.0))
+        } else {
+            print("Idle: unavailable")
+        }
         print("Skydive mic active:", CoreAudioMonitor.isSkydiveListening())
         let active = CoreAudioMonitor.snapshotActiveInputProcesses(excludingPID: getpid())
         print("Other active mic processes:", active.map(\.bundleID).sorted())
+
+    case "probe-peers":
+        let coord = PeerCoordinator(ephemeral: true)
+        coord.start()
+        let sem = DispatchSemaphore(value: 0)
+        Task {
+            let found = await coord.probeOnce(waitSeconds: 0.5)
+            print("Responding LAN peers (\(found.count)):")
+            for p in found {
+                print(String(format: "  %@ | idle=%.1fs | display=%@ | skydive=%@ | claimed=%@ | verifying=%@",
+                             String(p.deviceID.prefix(8)), p.idleSeconds, p.displayAvailable ? "on" : "off",
+                             p.skydiveListening ? "yes" : "no", p.recentlyClaimed ? "yes" : "no",
+                             p.currentlyVerifying ? "yes" : "no"))
+            }
+            coord.stop()
+            sem.signal()
+        }
+        sem.wait()
 
     case "inspect-skydive":
         print("Accessibility trusted:", SkydiveTrigger.isAccessibilityTrusted(prompt: false))

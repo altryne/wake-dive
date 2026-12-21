@@ -212,4 +212,123 @@ final class WakeDiveCoreTests: XCTestCase {
         let inactive = DisplayState(activeDisplayCount: 1, onlineDisplayCount: 1, screensAsleep: false, screenLocked: false, sessionOnConsole: false)
         XCTAssertEqual(inactive.pauseReason, .inactiveSession)
     }
+
+    func testConfigV4MigrationAndOverrides() throws {
+        let v3JSON = """
+        {
+          "configVersion": 3,
+          "pauseWhenDisplayOff": false,
+          "ignoredMicBundleIDs": ["anomaly.hex"]
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(WakeDiveConfig.self, from: v3JSON)
+        XCTAssertEqual(decoded.configVersion, WakeDiveConfig.currentVersion)
+        XCTAssertFalse(decoded.pauseWhenDisplayOff)
+        XCTAssertTrue(decoded.coordinateAcrossMacs)
+        XCTAssertEqual(decoded.activeInputWindowMinutes, 30)
+        XCTAssertEqual(decoded.ignoredMicBundleIDs, ["anomaly.hex"])
+
+        let v4OptOut = """
+        {
+          "configVersion": 4,
+          "coordinateAcrossMacs": false,
+          "activeInputWindowMinutes": 15
+        }
+        """.data(using: .utf8)!
+        let opt = try JSONDecoder().decode(WakeDiveConfig.self, from: v4OptOut)
+        XCTAssertFalse(opt.coordinateAcrossMacs)
+        XCTAssertEqual(opt.activeInputWindowMinutes, 15)
+    }
+
+    func testScaledBufferFrames() {
+        XCTAssertEqual(AudioCapture.scaledBufferFrames(preferredAt48k: 4096, sampleRate: 48000), 4096)
+        XCTAssertEqual(AudioCapture.scaledBufferFrames(preferredAt48k: 4096, sampleRate: 44100), 4096)
+        XCTAssertEqual(AudioCapture.scaledBufferFrames(preferredAt48k: 4096, sampleRate: 16000), 1024)
+        XCTAssertEqual(AudioCapture.scaledBufferFrames(preferredAt48k: 4096, sampleRate: 96000), 8192)
+        XCTAssertEqual(AudioCapture.scaledBufferFrames(preferredAt48k: 1024, sampleRate: 16000), 256)
+    }
+
+    func testSkydiveVoiceUIAlreadyActive() {
+        XCTAssertTrue(SkydiveTrigger.isVoiceUIAlreadyActive(buttonSummaries: [
+            "AXButton: Expand voice input | Expand voice input",
+            "AXButton: Stop Skydive",
+        ]))
+        XCTAssertFalse(SkydiveTrigger.isVoiceUIAlreadyActive(buttonSummaries: [
+            "AXButton: Stop Skydive",
+            "AXButton: Speak to Skydive | Speak to Skydive",
+        ]))
+        XCTAssertFalse(SkydiveTrigger.isVoiceUIAlreadyActive(buttonSummaries: [
+            "AXButton: Expand voice input",
+            "AXButton: Speak to Skydive",
+        ]))
+    }
+
+    func testPeerElectionRules() {
+        let now = 1000.0
+        let win = 1800.0 // 30 min
+
+        // Active fast path proceeds with no peers
+        if case .proceed = PeerElection.decide(myID: "macA", myIdle: 120, myPeakDb: -25, activeWindowSeconds: win, isDormantProbe: false, peers: [], now: now) {
+        } else {
+            XCTFail("Expected active Mac with no peers to proceed")
+        }
+
+        // Dormant probe proceeds when no peer responds (fail-open)
+        if case .proceed = PeerElection.decide(myID: "macB", myIdle: 7200, myPeakDb: -25, activeWindowSeconds: win, isDormantProbe: true, peers: [], now: now) {
+        } else {
+            XCTFail("Expected dormant Mac with no peers to proceed")
+        }
+
+        // Dormant probe suppresses when an awake peer was used within 30 min
+        let activePeer = PeerSnapshot(
+            message: PeerMessage(kind: .status, deviceID: "macA", seq: 1, idleSeconds: 60, peakRmsDb: -90, displayAvailable: true, skydiveListening: false, recentlyClaimed: false, currentlyVerifying: false),
+            receivedAt: now - 0.05
+        )
+        if case .suppress = PeerElection.decide(myID: "macB", myIdle: 7200, myPeakDb: -15, activeWindowSeconds: win, isDormantProbe: true, peers: [activePeer], now: now) {
+        } else {
+            XCTFail("Expected dormant Mac to yield to active awake peer")
+        }
+
+        // Locked/display-off peer does NOT suppress dormant Mac
+        let lockedPeer = PeerSnapshot(
+            message: PeerMessage(kind: .status, deviceID: "macA", seq: 2, idleSeconds: 10, peakRmsDb: -90, displayAvailable: false, skydiveListening: false, recentlyClaimed: false, currentlyVerifying: false),
+            receivedAt: now - 0.05
+        )
+        if case .proceed = PeerElection.decide(myID: "macB", myIdle: 7200, myPeakDb: -20, activeWindowSeconds: win, isDormantProbe: true, peers: [lockedPeer], now: now) {
+        } else {
+            XCTFail("Expected display-off peer not to suppress awake dormant Mac")
+        }
+
+        // Any peer that already claimed within 5s suppresses even an active Mac
+        let claimedPeer = PeerSnapshot(
+            message: PeerMessage(kind: .claim, deviceID: "macA", seq: 3, idleSeconds: 500, peakRmsDb: -20, displayAvailable: true, skydiveListening: false, recentlyClaimed: true, currentlyVerifying: false),
+            receivedAt: now - 1.0
+        )
+        if case .suppress = PeerElection.decide(myID: "macB", myIdle: 5, myPeakDb: -10, activeWindowSeconds: win, isDormantProbe: false, peers: [claimedPeer], now: now) {
+        } else {
+            XCTFail("Expected fresh claim to suppress duplicate trigger")
+        }
+
+        // Two active Macs hearing the same wake: fresher one outranks stale (20 min vs 10 s)
+        let fresherArmed = PeerSnapshot(
+            message: PeerMessage(kind: .armed, deviceID: "macZ", seq: 4, idleSeconds: 10, peakRmsDb: -30, displayAvailable: true, skydiveListening: false, recentlyClaimed: false, currentlyVerifying: true),
+            receivedAt: now - 0.2
+        )
+        if case .waitForPeer(let id, _) = PeerElection.decide(myID: "macA", myIdle: 1200, myPeakDb: -15, activeWindowSeconds: win, isDormantProbe: false, peers: [fresherArmed], now: now) {
+            XCTAssertEqual(id, "macZ")
+        } else {
+            XCTFail("Expected less-recent active Mac to wait on fresher armed peer")
+        }
+
+        // Two dormant Macs idle ~same time: louder (closer) mic wins
+        let louderDormant = PeerSnapshot(
+            message: PeerMessage(kind: .armed, deviceID: "macZ", seq: 5, idleSeconds: 7210, peakRmsDb: -15, displayAvailable: true, skydiveListening: false, recentlyClaimed: false, currentlyVerifying: true),
+            receivedAt: now - 0.1
+        )
+        if case .waitForPeer(let id, _) = PeerElection.decide(myID: "macA", myIdle: 7200, myPeakDb: -28, activeWindowSeconds: win, isDormantProbe: true, peers: [louderDormant], now: now) {
+            XCTAssertEqual(id, "macZ")
+        } else {
+            XCTFail("Expected quieter dormant Mac to yield to louder armed dormant peer")
+        }
+    }
 }

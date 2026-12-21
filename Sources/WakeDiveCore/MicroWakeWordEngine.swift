@@ -66,7 +66,6 @@ public final class MicroWakeWordEngine {
     private var window: [Float]
     private var windowIndex: Int = 0
     private var windowCount: Int = 0
-    private var windowSum: Float = 0.0
     private var probScratch: [Float]
 
     public var slidingWindowSize: Int { manifest.micro.slidingWindowSize }
@@ -130,7 +129,6 @@ public final class MicroWakeWordEngine {
         for i in 0..<window.count { window[i] = 0 }
         windowIndex = 0
         windowCount = 0
-        windowSum = 0
     }
 
     /// Processes 16 kHz mono signed 16-bit PCM samples.
@@ -177,17 +175,16 @@ public final class MicroWakeWordEngine {
         for i in 0..<n {
             let p = probScratch[i]
             lastRaw = p
-            if windowCount == winCap {
-                windowSum -= window[windowIndex]
-            } else {
+            if windowCount < winCap {
                 windowCount += 1
             }
             window[windowIndex] = p
-            windowSum += p
             windowIndex = (windowIndex + 1) % winCap
 
             if windowCount == winCap {
-                let mean = max(0, windowSum / Float(winCap))
+                var sum: Float = 0
+                for j in 0..<winCap { sum += window[j] }
+                let mean = max(0, sum / Float(winCap))
                 lastMean = mean
                 if mean > maxMean { maxMean = mean }
                 if mean > threshold { triggered = true }

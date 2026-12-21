@@ -5,13 +5,13 @@
 <h1 align="center">Wake Dive</h1>
 
 <p align="center">
-  A tiny (<strong>5.9 MB</strong>) native macOS menu bar app that listens locally for <strong>"Hey Skydive"</strong> and wakes OpenAI Skydive straight into <strong>voice mode</strong>.
+  A tiny (<strong>6.1 MB</strong>) native macOS menu bar app that listens locally for <strong>"Hey Skydive"</strong> and wakes OpenAI Skydive straight into <strong>voice mode</strong>.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0D5BFF?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/model-60.9%20KB%20INT8-1AB2FF?style=flat-square" alt="60.9 KB INT8 model">
-  <img src="https://img.shields.io/badge/engine%20CPU-0.052%25%20of%201%20core-0A8F5B?style=flat-square" alt="0.052% CPU">
+  <img src="https://img.shields.io/badge/engine%20CPU-0.033%25%20of%201%20core-0A8F5B?style=flat-square" alt="0.033% CPU">
   <img src="https://img.shields.io/badge/license-Apache--2.0-555555?style=flat-square" alt="Apache-2.0">
 </p>
 
@@ -22,18 +22,19 @@ No Python, no Electron, and no cloud calls. Everything stays on-device and is bu
 | Metric | Result (Apple M3 Max, macOS 26.7) |
 |---|---|
 | Wake-word model | **60.9 KB** INT8 (`26,049` params, fits in L1 cache) |
-| App bundle | **5.9 MB** native Swift + C++ |
-| Wake-word engine alone | **0.052% of 1 core** (`300 s` of audio in `0.155 s`, 1,934× real-time) |
-| Live mic (`4096`-frame buffer, default) | **0.29% of 1 core**, `11.6 Hz` wakeups, `20.8 MB` RSS (`wakedive-cli`) |
+| App bundle | **6.1 MB** native Swift + C++ |
+| Wake-word engine alone (P-core / E-core) | **0.033%** P-core (`300 s` in `0.100 s`, 2,994× RT) · **0.193%** E-core |
+| Live mic (`4096`-frame buffer, 10 s, ungated) | **0.28% of 1 core**, `11.7 Hz` wakeups, `21.1 MB` RSS (`wakedive-cli`) |
 | Live mic (`512`-frame macOS default, reference model) | `0.92%` of 1 core, `93.7 Hz` wakeups |
 
 Why it stays so light:
 
-- **8× fewer audio wakeups:** Reads straight from CoreAudio in `4096`-frame bursts (`11.6 Hz` instead of macOS's default `93.7 Hz`), keeping the real-time audio callback lock-free and allocation-free.
-- **Single-threaded on efficiency cores:** Runs `libtensorflowlite_c` on 1 thread with no background threadpool, scheduled on a `.utility` queue. Because continuous inference uses only `0.052%` of a core, the optional silence gate defaults to off so quiet wakes are never clipped.
-- **Zero-idle optional double-check:** Keeps a tiny `80 KB` rolling 2.5 s audio buffer and only invokes Apple's on-device `SFSpeechRecognizer` *after* the `60.9 KB` model triggers (`0%` idle CPU) to reject stray false wakes.
+- **8× fewer audio wakeups + Accelerate DSP:** Reads straight from CoreAudio in `~85 ms` bursts (`4096` frames / `11.7 Hz` at 48 kHz, scaled down to `1024` frames on 16 kHz USB mics to avoid extra lag), running `vDSP_desamp` resampling, `vDSP_fft_zrip` spectrogram FFTs, and hardware `sqrt` with a lock-free ring buffer.
+- **Single-threaded on efficiency cores:** Runs `libtensorflowlite_c` on 1 thread with no background threadpool, scheduled on a `.utility` queue. Because continuous inference is so light, the optional silence gate defaults to off so quiet wakes are never clipped.
+- **Zero-idle optional double-check:** Keeps a tiny `80 KB` rolling audio buffer and only invokes Apple's on-device `SFSpeechRecognizer` *after* the `60.9 KB` model triggers (`0%` idle CPU) to reject stray false wakes.
 - **Zero idle UI or polling:** No Dock icon, no background timers, and the live level meter only updates while the popover is open.
-- **Closes the mic when not in use:** Listens to CoreAudio and display/session events (zero polling) to drop to `0%` audio CPU while Skydive or another mic app (Zoom, calls, etc.) is active, during Mac sleep, or whenever your display is off/locked or switched away — handy when running Wake Dive on both a laptop and a Mac mini.
+- **Closes the mic when not in use:** Listens to CoreAudio and display/session events (zero polling) to drop to `0%` audio CPU while Skydive or another mic app (Zoom, calls, etc. — with a one-click **Ignore** for pre-warmed dictation apps) is active, during Mac sleep, or whenever your display is off/locked or switched away.
+- **Multi-Mac aware (zero idle traffic):** If you run Wake Dive on both a laptop and a Mac mini with both displays awake, a Mac with keyboard/mouse activity in the last 30 minutes (configurable) triggers immediately; a dormant Mac runs a `250 ms` local-network UDP check so only the active Mac opens Skydive.
 - **Keeps AirPods in stereo:** Defaults to your built-in microphone so Bluetooth headphones stay in full-quality audio instead of switching to call mode. You can pick any mic in the menu bar popover.
 
 ## Install

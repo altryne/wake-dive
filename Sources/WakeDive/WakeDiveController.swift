@@ -8,7 +8,7 @@ public enum ListenerState: Equatable {
     case stopped
     case pausedByUser
     case pausedForSkydive
-    case pausedForOtherApp(String)
+    case pausedForOtherApp(name: String, bundleID: String)
     case pausedForDisplayOff
     case pausedForLockedScreen
     case pausedForInactiveSession
@@ -23,7 +23,7 @@ public enum ListenerState: Equatable {
         case .stopped: return "Stopped"
         case .pausedByUser: return "Paused"
         case .pausedForSkydive: return "Skydive Active"
-        case .pausedForOtherApp(let app): return "Paused (\(app))"
+        case .pausedForOtherApp(let app, _): return "Paused (\(app))"
         case .pausedForDisplayOff: return "Paused (Display Off)"
         case .pausedForLockedScreen: return "Paused (Locked)"
         case .pausedForInactiveSession: return "Paused (Inactive)"
@@ -88,6 +88,7 @@ public final class WakeDiveController: ObservableObject {
     private let capture = AudioCapture()
     private let monitor = CoreAudioMonitor()
     private let displayMonitor = DisplayMonitor()
+    private let peerCoordinator = PeerCoordinator()
     private let gate = EnergyGate()
     private let speechVerifier = SpeechVerifier()
     private var engine: MicroWakeWordEngine?
@@ -101,10 +102,20 @@ public final class WakeDiveController: ObservableObject {
     private var historyCount: Int = 0
 
     private var skydiveActive = false
+    private var allOtherActiveApps: Set<AudioInputProcess> = []
     private var otherActiveApps: Set<AudioInputProcess> = []
     private var isSleeping = false
     private var isTriggerInFlight = false
-    private var isVerifyingInFlight = false
+    private var isVerifyingInFlight = false {
+        didSet {
+            peerFlagLock.lock()
+            _peerVerifying = isVerifyingInFlight
+            peerFlagLock.unlock()
+        }
+    }
+    private let peerFlagLock = NSLock()
+    private var _peerVerifying = false
+    private var _peerLastPeakDb: Float = -90
     private var cooldownUntil: Date = .distantPast
     private var pendingResumeWork: DispatchWorkItem?
     private var pendingRouteWork: DispatchWorkItem?
@@ -147,6 +158,27 @@ public final class WakeDiveController: ObservableObject {
         }
         displayMonitor.start()
 
+        peerCoordinator.statusProvider = { [weak self] in
+            guard let self else {
+                return LocalPeerStatus(idleSeconds: 999_999, peakRmsDb: -90, displayAvailable: false, skydiveListening: false, recentlyClaimed: false, currentlyVerifying: false)
+            }
+            self.peerFlagLock.lock()
+            let verifying = self._peerVerifying
+            let peak = self._peerLastPeakDb
+            self.peerFlagLock.unlock()
+            return LocalPeerStatus(
+                idleSeconds: SystemIdle.secondsSinceLastInput() ?? 999_999,
+                peakRmsDb: peak,
+                displayAvailable: DisplayMonitor.snapshot().isDisplayAvailable,
+                skydiveListening: CoreAudioMonitor.isSkydiveListening(),
+                recentlyClaimed: false, // PeerCoordinator tracks its own lastClaimSentAt on-queue
+                currentlyVerifying: verifying
+            )
+        }
+        if settings.config.coordinateAcrossMacs {
+            peerCoordinator.start()
+        }
+
         let wsnc = NSWorkspace.shared.notificationCenter
         wsnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             self?.isSleeping = true
@@ -154,6 +186,7 @@ public final class WakeDiveController: ObservableObject {
         }
         wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.isSleeping = false
+            self?.peerCoordinator.rebind()
             self?.scheduleReconcile(delay: 1.0)
         }
 
@@ -171,6 +204,7 @@ public final class WakeDiveController: ObservableObject {
         capture.removeHardwareListeners()
         monitor.stop()
         displayMonitor.stop()
+        peerCoordinator.stop()
         state = .stopped
     }
 
@@ -252,7 +286,24 @@ public final class WakeDiveController: ObservableObject {
     }
 
     public func triggerManually() {
+        if settings.config.coordinateAcrossMacs {
+            let idle = SystemIdle.secondsSinceLastInput() ?? 0
+            peerCoordinator.broadcastClaim(idleSeconds: idle, peakRmsDb: 0)
+        }
         fireTrigger(reason: "manual test")
+    }
+
+    public func ignoreMicApp(_ bundleID: String) {
+        guard !bundleID.isEmpty, !settings.config.ignoredMicBundleIDs.contains(bundleID) else { return }
+        settings.config.ignoredMicBundleIDs.append(bundleID)
+        settings.config.ignoredMicBundleIDs.sort()
+        WakeDiveLog.write("Ignored mic app: \(bundleID)")
+    }
+
+    public func clearIgnoredMicApps() {
+        guard !settings.config.ignoredMicBundleIDs.isEmpty else { return }
+        settings.config.ignoredMicBundleIDs = []
+        WakeDiveLog.write("Cleared ignored mic apps")
     }
 
     private func handleConfigChanged(_ newCfg: WakeDiveConfig) {
@@ -264,6 +315,19 @@ public final class WakeDiveController: ObservableObject {
         if oldCfg.customModelJSONPath != newCfg.customModelJSONPath {
             loadedModelPath = nil
             loadEngineIfNeeded()
+        }
+
+        if oldCfg.coordinateAcrossMacs != newCfg.coordinateAcrossMacs {
+            if newCfg.coordinateAcrossMacs {
+                peerCoordinator.start()
+            } else {
+                peerCoordinator.stop()
+            }
+        }
+
+        if oldCfg.ignoredMicBundleIDs != newCfg.ignoredMicBundleIDs {
+            let ignored = Set(newCfg.ignoredMicBundleIDs)
+            otherActiveApps = allOtherActiveApps.filter { !ignored.contains($0.bundleID) }
         }
 
         let audioRestartNeeded =
@@ -328,8 +392,10 @@ public final class WakeDiveController: ObservableObject {
     private func handleActiveMicProcessesChanged(_ active: Set<AudioInputProcess>) {
         let wasSkydive = skydiveActive
         let wasOther = !otherActiveApps.isEmpty
+        let ignored = Set(settings.config.ignoredMicBundleIDs)
         skydiveActive = active.contains { CoreAudioMonitor.skydiveBundleIDs.contains($0.bundleID) }
-        otherActiveApps = active.filter { !CoreAudioMonitor.skydiveBundleIDs.contains($0.bundleID) }
+        allOtherActiveApps = active.filter { !CoreAudioMonitor.skydiveBundleIDs.contains($0.bundleID) }
+        otherActiveApps = allOtherActiveApps.filter { !ignored.contains($0.bundleID) }
 
         let nowSkydive = skydiveActive
         let nowOther = !otherActiveApps.isEmpty
@@ -396,10 +462,10 @@ public final class WakeDiveController: ObservableObject {
             state = .pausedForSkydive
             return
         }
-        if cfg.pauseDuringOtherMicApps, let first = otherActiveApps.first {
+        if cfg.pauseDuringOtherMicApps, let first = otherActiveApps.sorted(by: { $0.bundleID < $1.bundleID }).first {
             capture.stop()
             let short = first.bundleID.split(separator: ".").last.map(String.init) ?? first.bundleID
-            state = .pausedForOtherApp(short)
+            state = .pausedForOtherApp(name: short, bundleID: first.bundleID)
             return
         }
         guard hasMicPermission else {
@@ -530,11 +596,50 @@ public final class WakeDiveController: ObservableObject {
             engine.reset(keepFrontendWarm: true)
             let prob = res.maxMeanProbability
             let shouldVerify = cfg.verifyWithOnDeviceSpeech
+            let chunkDb = cfg.verifyWithOnDeviceSpeech ? Self.computePeakRmsDb(history: snapshotHistoryOnWorkerQueue(maxSamples: 19_200)) : Self.computeRmsDb(samples)
             DispatchQueue.main.async { [weak self] in
                 guard let self, Date() >= self.cooldownUntil, !self.isTriggerInFlight, !self.isVerifyingInFlight else { return }
-                self.handleStage1Detection(probability: prob, shouldVerify: shouldVerify)
+                self.handleStage1Detection(probability: prob, shouldVerify: shouldVerify, peakRmsDb: chunkDb)
             }
         }
+    }
+
+    private func snapshotHistoryOnWorkerQueue(maxSamples: Int) -> [Int16] {
+        let count = min(historyCount, maxSamples)
+        guard count > 0 else { return [] }
+        let cap = Self.historyCapacity
+        var out = [Int16](repeating: 0, count: count)
+        let start = (historyWriteIdx - count + cap) % cap
+        let first = min(count, cap - start)
+        historyBuf.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                memcpy(d, s + start, first * MemoryLayout<Int16>.size)
+                if count > first {
+                    memcpy(d + first, s, (count - first) * MemoryLayout<Int16>.size)
+                }
+            }
+        }
+        return out
+    }
+
+    private static func computePeakRmsDb(history: [Int16]) -> Float {
+        guard !history.isEmpty else { return -90 }
+        let win = 1600 // 100 ms windows
+        var best: Float = -90
+        var i = 0
+        while i < history.count {
+            let end = min(history.count, i + win)
+            var sumSq: Double = 0
+            for j in i..<end {
+                let v = Double(history[j]) / 32768.0
+                sumSq += v * v
+            }
+            let db = Float(20.0 * log10(max(sqrt(sumSq / Double(end - i)), 1e-6)))
+            if db > best { best = db }
+            i = end
+        }
+        return best
     }
 
     private static func computeRmsDb(_ samples: UnsafeBufferPointer<Int16>) -> Float {
@@ -547,24 +652,36 @@ public final class WakeDiveController: ObservableObject {
         return Float(20.0 * log10(max(sqrt(sumSq / Double(samples.count)), 1e-6)))
     }
 
-    private func handleStage1Detection(probability: Float, shouldVerify: Bool) {
+    private func handleStage1Detection(probability: Float, shouldVerify: Bool, peakRmsDb: Float) {
         if settings.config.pauseWhenDisplayOff && !displayMonitor.refresh(forceEmit: false).isDisplayAvailable {
             reconcile()
             return
         }
+        peerFlagLock.lock()
+        _peerLastPeakDb = peakRmsDb
+        peerFlagLock.unlock()
+
+        let coordinate = settings.config.coordinateAcrossMacs
+        let stage1Idle = SystemIdle.secondsSinceLastInput()
+        if coordinate {
+            // Broadcast ARMED in parallel with Stage 2 so a simultaneous wake on two Macs
+            // negotiates with zero added delay when this Mac is active.
+            peerCoordinator.broadcastArmed(idleSeconds: stage1Idle ?? 999_999, peakRmsDb: peakRmsDb)
+        }
+
         let scoreStr = String(format: "%.3f", probability)
         if shouldVerify && SpeechVerifier.isAuthorized && SpeechVerifier.supportsOnDevice {
             isVerifyingInFlight = true
             let phrase = targetWakePhrase
             let verifier = speechVerifier
             let cap = capture
-            WakeDiveLog.write("Stage 1 hit (score=\(scoreStr)); capturing tail for on-device Stage-2 check")
-            // Collect 180 ms of trailing audio so the end of "skydive" is inside the buffer.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+            WakeDiveLog.write("Stage 1 hit (score=\(scoreStr), peak=\(String(format: "%.1f", peakRmsDb)) dBFS); capturing tail for Stage-2 check")
+            // Collect 120 ms of trailing audio so the end of "skydive" is inside the buffer.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
                 guard let self else { return }
                 var snapshot: [Int16] = []
                 cap.processingQueue.sync {
-                    snapshot = self.snapshotHistoryOnWorkerQueue()
+                    snapshot = self.snapshotHistoryOnWorkerQueue(maxSamples: 25_600)
                 }
                 Task { [weak self] in
                     let t0 = CFAbsoluteTimeGetCurrent()
@@ -572,34 +689,121 @@ public final class WakeDiveController: ObservableObject {
                     let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
                     await MainActor.run {
                         guard let self else { return }
-                        self.isVerifyingInFlight = false
-                        guard self.settings.config.enabled, !self.isSleeping, !self.skydiveActive else { return }
+                        guard self.settings.config.enabled, !self.isSleeping, !self.skydiveActive else {
+                            self.isVerifyingInFlight = false
+                            if coordinate { self.peerCoordinator.broadcastCancel() }
+                            return
+                        }
                         if self.settings.config.pauseWhenDisplayOff && !self.displayMonitor.refresh(forceEmit: false).isDisplayAvailable {
+                            self.isVerifyingInFlight = false
+                            if coordinate { self.peerCoordinator.broadcastCancel() }
                             self.reconcile()
                             return
                         }
                         switch result {
                         case .accepted(let transcript):
                             WakeDiveLog.write("Stage 2 ACCEPTED in \(ms) ms (score=\(scoreStr), transcript=\"\(transcript)\")")
-                            self.fireTrigger(reason: "wake word \(scoreStr) verified \"\(transcript)\"")
+                            self.coordinateAndTrigger(
+                                reason: "wake word \(scoreStr) verified \"\(transcript)\"",
+                                peakRmsDb: peakRmsDb
+                            )
                         case .rejected(let transcript):
+                            self.isVerifyingInFlight = false
+                            if coordinate { self.peerCoordinator.broadcastCancel() }
                             WakeDiveLog.write("Stage 2 REJECTED in \(ms) ms (score=\(scoreStr), transcript=\"\(transcript)\")")
                             self.cooldownUntil = Date().addingTimeInterval(0.8)
                             self.lastOutcome = transcript.isEmpty ? "Ignored (no speech)" : "Ignored: \"\(transcript)\""
                         case .timedOut:
+                            self.isVerifyingInFlight = false
+                            if coordinate { self.peerCoordinator.broadcastCancel() }
                             WakeDiveLog.write("Stage 2 TIMED OUT in \(ms) ms (score=\(scoreStr)); ignoring")
                             self.cooldownUntil = Date().addingTimeInterval(0.8)
                             self.lastOutcome = "Ignored (verify timeout)"
                         case .unavailable(let reason):
                             WakeDiveLog.write("Stage 2 unavailable (\(reason)); falling back to Stage 1 (score=\(scoreStr))")
-                            self.fireTrigger(reason: "wake word \(scoreStr) (stage 2 unavailable)")
+                            self.coordinateAndTrigger(
+                                reason: "wake word \(scoreStr) (stage 2 unavailable)",
+                                peakRmsDb: peakRmsDb
+                            )
                         }
                     }
                 }
             }
         } else {
-            WakeDiveLog.write("Stage 1 hit (score=\(scoreStr); stage 2 skipped)")
-            fireTrigger(reason: "wake word (\(scoreStr))")
+            isVerifyingInFlight = true
+            WakeDiveLog.write("Stage 1 hit (score=\(scoreStr), peak=\(String(format: "%.1f", peakRmsDb)) dBFS; stage 2 skipped)")
+            coordinateAndTrigger(reason: "wake word (\(scoreStr))", peakRmsDb: peakRmsDb)
+        }
+    }
+
+    private func coordinateAndTrigger(reason: String, peakRmsDb: Float) {
+        let cfg = settings.config
+        guard cfg.coordinateAcrossMacs else {
+            isVerifyingInFlight = false
+            fireTrigger(reason: reason)
+            return
+        }
+
+        let activeWindow = Double(max(1, cfg.activeInputWindowMinutes)) * 60.0
+        let idleOpt = SystemIdle.secondsSinceLastInput()
+        let myIdle = idleOpt ?? 999_999
+        let isDormant = (idleOpt == nil) || (myIdle > activeWindow)
+
+        Task { [weak self] in
+            guard let self else { return }
+            var decision: PeerDecision
+            if isDormant {
+                WakeDiveLog.write("Dormant Mac (idle=\(Int(myIdle))s > \(Int(activeWindow))s); checking LAN peers (250 ms)")
+                decision = await self.peerCoordinator.probeAndDecide(
+                    myIdle: myIdle,
+                    myPeakDb: peakRmsDb,
+                    activeWindowSeconds: activeWindow,
+                    waitSeconds: 0.25
+                )
+            } else {
+                decision = self.peerCoordinator.decideImmediately(
+                    myIdle: myIdle,
+                    myPeakDb: peakRmsDb,
+                    activeWindowSeconds: activeWindow
+                )
+            }
+
+            if case .waitForPeer(let peerID, let waitReason) = decision {
+                WakeDiveLog.write("Peer check: \(waitReason)")
+                decision = await self.peerCoordinator.waitForPeerResolution(
+                    peerID: peerID,
+                    myIdle: myIdle,
+                    myPeakDb: peakRmsDb,
+                    activeWindowSeconds: activeWindow,
+                    isDormantProbe: isDormant,
+                    timeoutSeconds: 0.65
+                )
+            }
+
+            let finalDecision = decision
+            await MainActor.run {
+                self.isVerifyingInFlight = false
+                guard self.settings.config.enabled, !self.isSleeping, !self.skydiveActive else {
+                    self.peerCoordinator.broadcastCancel()
+                    return
+                }
+                if self.settings.config.pauseWhenDisplayOff && !self.displayMonitor.refresh(forceEmit: false).isDisplayAvailable {
+                    self.peerCoordinator.broadcastCancel()
+                    self.reconcile()
+                    return
+                }
+                switch finalDecision {
+                case .proceed(let why):
+                    WakeDiveLog.write("Peer check PROCEED: \(why)")
+                    self.peerCoordinator.broadcastClaim(idleSeconds: myIdle, peakRmsDb: peakRmsDb)
+                    self.fireTrigger(reason: reason)
+                case .suppress(let why), .waitForPeer(_, let why):
+                    WakeDiveLog.write("Peer check SUPPRESSED: \(why)")
+                    self.peerCoordinator.broadcastCancel()
+                    self.cooldownUntil = Date().addingTimeInterval(1.5)
+                    self.lastOutcome = "Handled by other Mac"
+                }
+            }
         }
     }
 

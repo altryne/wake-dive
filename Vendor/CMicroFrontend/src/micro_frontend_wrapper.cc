@@ -158,6 +158,7 @@ struct WDMicroWakeWord {
     size_t pcm_pending_count = 0;
 
     std::vector<uint8_t> quant_input; // stride * 40 bytes (reinterpreted as int8 when kTfLiteInt8)
+    uint8_t quant_lut[1024]{};
     int32_t accumulated_frames = 0;
 };
 
@@ -238,6 +239,18 @@ static bool build_interpreter(WDMicroWakeWord *ctx, char *err, size_t err_len) {
     }
 
     ctx->quant_input.assign(static_cast<size_t>(ctx->info.stride) * kFeatureSize, 0);
+    const float inv_scale = kFloat32Scale / ctx->info.input_scale;
+    const float zp = static_cast<float>(ctx->info.input_zero_point);
+    for (size_t v = 0; v < 1024; ++v) {
+        const float q = std::nearbyintf(static_cast<float>(v) * inv_scale + zp);
+        if (ctx->info.input_type == kTfLiteInt8) {
+            const float clamped = q < -128.0f ? -128.0f : (q > 127.0f ? 127.0f : q);
+            ctx->quant_lut[v] = static_cast<uint8_t>(static_cast<int8_t>(clamped));
+        } else {
+            const float clamped = q < 0.0f ? 0.0f : (q > 255.0f ? 255.0f : q);
+            ctx->quant_lut[v] = static_cast<uint8_t>(clamped);
+        }
+    }
     ctx->accumulated_frames = 0;
     return true;
 }
@@ -378,26 +391,12 @@ int32_t wd_mww_process_pcm16(
                 continue;
             }
 
-            const float scale = ctx->info.input_scale;
-            const float zp = static_cast<float>(ctx->info.input_zero_point);
             const size_t row_off = static_cast<size_t>(ctx->accumulated_frames) * kFeatureSize;
-
-            if (ctx->info.input_type == kTfLiteInt8) {
-                auto *dst = reinterpret_cast<int8_t *>(ctx->quant_input.data()) + row_off;
-                for (size_t i = 0; i < kFeatureSize; ++i) {
-                    const float val = static_cast<float>(fo.values[i]) * kFloat32Scale;
-                    const float q = std::nearbyintf(val / scale + zp);
-                    const float clamped = q < -128.0f ? -128.0f : (q > 127.0f ? 127.0f : q);
-                    dst[i] = static_cast<int8_t>(clamped);
-                }
-            } else {
-                auto *dst = ctx->quant_input.data() + row_off;
-                for (size_t i = 0; i < kFeatureSize; ++i) {
-                    const float val = static_cast<float>(fo.values[i]) * kFloat32Scale;
-                    const float q = std::nearbyintf(val / scale + zp);
-                    const float clamped = q < 0.0f ? 0.0f : (q > 255.0f ? 255.0f : q);
-                    dst[i] = static_cast<uint8_t>(clamped);
-                }
+            uint8_t *dst = ctx->quant_input.data() + row_off;
+            const uint8_t *lut = ctx->quant_lut;
+            for (size_t i = 0; i < kFeatureSize; ++i) {
+                const uint16_t raw = fo.values[i];
+                dst[i] = lut[raw < 1024 ? raw : 1023];
             }
 
             ctx->accumulated_frames += 1;
