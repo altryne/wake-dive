@@ -131,31 +131,31 @@ public enum SkydiveTrigger {
                 return .needsAccessibilityPermission
             }
 
-            // Ensure Skydive.app is running
+            // Release our mic before launching/waking Skydive so its audio opens without contention.
+            await releaseMic()
+            try? await Task.sleep(nanoseconds: 80_000_000)
+
+            // Ensure Skydive.app is running.
+            // IMPORTANT: Do NOT blindly send ⌃Space right after a cold launch!
+            // Cold-launching Skydive.app already opens its launcher window (even when Codex/ChatGPT
+            // is closed). Sending ⌃Space while Skydive is still booting causes SkydiveHelper to queue
+            // an (aevt,rapp) reopen event that toggles the brand-new window closed and exits Skydive
+            // with status 0 (~14 ms after receiving rapp).
             var skydiveApp = runningSkydiveApp()
+            var didColdLaunch = false
             if skydiveApp == nil {
                 WakeDiveLog.write("Skydive.app not running; launching...")
                 if await launchSkydiveApp() {
-                    for _ in 0..<25 {
-                        if let app = runningSkydiveApp() {
-                            skydiveApp = app
-                            break
-                        }
-                        try? await Task.sleep(nanoseconds: 100_000_000)
-                    }
-                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    didColdLaunch = true
+                    skydiveApp = await waitForRunningSkydive(timeoutSeconds: 5.0)
                 }
             }
-
-            // Release our mic first so LiveKitWebRTC opens cleanly without contention
-            await releaseMic()
-            try? await Task.sleep(nanoseconds: 80_000_000)
 
             let launcherInput = readLauncherInput() ?? "unknown"
             let prevFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
             let initialWindows = skydiveApp.map { visibleWindows(pid: $0.processIdentifier) } ?? []
             let wasVisible = !initialWindows.isEmpty
-            WakeDiveLog.write("Trigger start: launcherInput=\(launcherInput) wasVisible=\(wasVisible) windows=[\(initialWindows.map(\.description).joined(separator: ", "))] front=\(prevFront)")
+            WakeDiveLog.write("Trigger start: launcherInput=\(launcherInput) wasVisible=\(wasVisible) coldLaunch=\(didColdLaunch) windows=[\(initialWindows.map(\.description).joined(separator: ", "))] front=\(prevFront)")
 
             if wasVisible, let app = skydiveApp {
                 // Skydive's overlay is already on screen (likely typing mode or disconnected).
@@ -180,35 +180,100 @@ public enum SkydiveTrigger {
                 }
                 if visibleWindows(pid: app.processIdentifier).isEmpty {
                     await postKeyComboGlobally(config.openSkydiveShortcut)
-                    return await awaitOpenAndEnsureVoice(app: app, config: config, launcherInput: launcherInput)
+                    return await awaitOpenAndEnsureVoice(app: app, config: config, launcherInput: launcherInput, windowTimeoutSeconds: 1.8)
                 }
                 logUnconfirmedState(pid: app.processIdentifier)
                 return .triggeredUnconfirmed
             }
 
-            // Skydive is currently closed/minimized: send its global open hotkey (default Control + Space).
-            await postKeyComboGlobally(config.openSkydiveShortcut)
-            guard let app = skydiveApp ?? runningSkydiveApp() else {
+            if didColdLaunch, let app = skydiveApp {
+                // Wait for the cold-launched Skydive window to finish appearing before deciding
+                // whether a hotkey is needed (avoids duplicate rapp toggling it closed).
+                let coldAppeared = await waitForWindowOrExit(app: app, timeoutSeconds: 5.0)
+                if coldAppeared {
+                    WakeDiveLog.write("Cold-launched Skydive appeared without sending \(config.openSkydiveShortcut.displayString)")
+                    return await awaitOpenAndEnsureVoice(app: app, config: config, launcherInput: launcherInput, windowTimeoutSeconds: 0.5)
+                }
+                if app.isTerminated {
+                    WakeDiveLog.write("Cold-launched Skydive exited before showing a window; sending \(config.openSkydiveShortcut.displayString) once via SkydiveHelper")
+                } else {
+                    WakeDiveLog.write("Cold-launched Skydive stayed hidden after 5.0s; sending \(config.openSkydiveShortcut.displayString)")
+                }
+                await postKeyComboGlobally(config.openSkydiveShortcut)
+                guard let liveApp = await waitForRunningSkydive(timeoutSeconds: 2.5) else {
+                    return .triggeredUnconfirmed
+                }
+                return await awaitOpenAndEnsureVoice(app: liveApp, config: config, launcherInput: launcherInput, windowTimeoutSeconds: 3.0)
+            }
+
+            // Skydive is already running in the background (hidden/minimized) — or couldn't be
+            // launched directly (let SkydiveHelper handle the shortcut): send its global open hotkey.
+            if Self.shouldSendInitialOpenHotkey(wasVisible: wasVisible, didColdLaunch: didColdLaunch) {
+                await postKeyComboGlobally(config.openSkydiveShortcut)
+            }
+            let resolvedApp: NSRunningApplication?
+            if let existing = skydiveApp {
+                resolvedApp = existing
+            } else {
+                resolvedApp = await waitForRunningSkydive(timeoutSeconds: 2.5)
+            }
+            guard let app = resolvedApp else {
                 return .triggeredUnconfirmed
             }
-            return await awaitOpenAndEnsureVoice(app: app, config: config, launcherInput: launcherInput)
+            return await awaitOpenAndEnsureVoice(app: app, config: config, launcherInput: launcherInput, windowTimeoutSeconds: skydiveApp == nil ? 3.5 : 1.8)
         }
+    }
+
+    private static func waitForRunningSkydive(timeoutSeconds: Double) async -> NSRunningApplication? {
+        let stepNs: UInt64 = 100_000_000
+        let totalNs = UInt64(max(0.1, timeoutSeconds) * 1_000_000_000)
+        var elapsed: UInt64 = 0
+        while elapsed <= totalNs {
+            if let app = runningSkydiveApp(), !app.isTerminated {
+                return app
+            }
+            if elapsed >= totalNs { break }
+            try? await Task.sleep(nanoseconds: stepNs)
+            elapsed += stepNs
+        }
+        return nil
+    }
+
+    /// Cold-launching `Skydive.app` already opens its overlay; sending `⌃Space` immediately
+    /// causes `SkydiveHelper` to queue an `(aevt,rapp)` that toggles it closed and exits it.
+    public static func shouldSendInitialOpenHotkey(wasVisible: Bool, didColdLaunch: Bool) -> Bool {
+        !wasVisible && !didColdLaunch
+    }
+
+    private static func waitForWindowOrExit(app: NSRunningApplication, timeoutSeconds: Double) async -> Bool {
+        let pid = app.processIdentifier
+        let stepNs: UInt64 = 100_000_000
+        let totalNs = UInt64(max(0.2, timeoutSeconds) * 1_000_000_000)
+        var elapsed: UInt64 = 0
+        while elapsed < totalNs {
+            if app.isTerminated { return false }
+            if CoreAudioMonitor.isSkydiveListening() || !visibleWindows(pid: pid).isEmpty {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: stepNs)
+            elapsed += stepNs
+        }
+        return !app.isTerminated && (CoreAudioMonitor.isSkydiveListening() || !visibleWindows(pid: pid).isEmpty)
     }
 
     private static func awaitOpenAndEnsureVoice(
         app: NSRunningApplication,
         config: WakeDiveConfig,
-        launcherInput: String
+        launcherInput: String,
+        windowTimeoutSeconds: Double = 1.8
     ) async -> TriggerOutcome {
         let pid = app.processIdentifier
         guard config.ensureVoiceMode else {
             return .triggeredUnconfirmed
         }
 
-        // Wait up to 1.0 s for either Skydive's mic or visible window to appear.
-        let appeared = await waitUntil(timeoutSeconds: 1.0) {
-            CoreAudioMonitor.isSkydiveListening() || !visibleWindows(pid: pid).isEmpty
-        }
+        // Wait for either Skydive's mic or visible window to appear (stop early if it exits).
+        let appeared = await waitForWindowOrExit(app: app, timeoutSeconds: windowTimeoutSeconds)
         if CoreAudioMonitor.isSkydiveListening() {
             return .triggeredVoiceConfirmed
         }

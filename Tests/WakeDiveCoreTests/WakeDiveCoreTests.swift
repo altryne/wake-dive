@@ -320,6 +320,10 @@ final class WakeDiveCoreTests: XCTestCase {
             "AXButton: Unmute Remote Playback",
             "AXButton: Expand voice input",
         ]))
+        XCTAssertTrue(SkydiveTrigger.shouldSendInitialOpenHotkey(wasVisible: false, didColdLaunch: false))
+        XCTAssertFalse(SkydiveTrigger.shouldSendInitialOpenHotkey(wasVisible: false, didColdLaunch: true))
+        XCTAssertFalse(SkydiveTrigger.shouldSendInitialOpenHotkey(wasVisible: true, didColdLaunch: false))
+        XCTAssertFalse(SkydiveTrigger.shouldSendInitialOpenHotkey(wasVisible: true, didColdLaunch: true))
     }
 
     func testConfigV5MigrationAndVoiceMatchOverrides() throws {
