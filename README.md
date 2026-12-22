@@ -65,13 +65,10 @@ An always-on listener has no business showing up in Activity Monitor. We trained
 
 ## Install
 
-You need **macOS 14.0+ on Apple Silicon** and Xcode Command Line Tools. There's no signed `.dmg` yet (the `models-v1` release only holds the optional Voice Match model), so for now you build it yourself:
+Requires **macOS 14.0+ on Apple Silicon**.
 
-```bash
-git clone https://github.com/altryne/wake-dive.git && cd wake-dive
-./scripts/build_app.sh --install
-open /Applications/WakeDive.app
-```
+1. Download **[WakeDive-0.1.0-arm64.dmg](https://github.com/altryne/wake-dive/releases/download/v0.1.0/WakeDive-0.1.0-arm64.dmg)** (`~2 MB`, signed and notarized by Apple). Or browse [Releases](https://github.com/altryne/wake-dive/releases/latest) for the `.zip` and SHA-256 checksums.
+2. Open the `.dmg`, drag **Wake Dive** into **Applications**, and launch it.
 
 On first launch, macOS asks for:
 
@@ -83,7 +80,15 @@ On first launch, macOS asks for:
 You'll see the standard orange mic indicator in the menu bar whenever Wake Dive is listening. That's macOS doing its job.
 
 <details>
-<summary><strong>Build notes: signing, custom models, releases</strong></summary>
+<summary><strong>Build from source (signing, custom models, releases)</strong></summary>
+
+Requires Xcode Command Line Tools (`swift`).
+
+```bash
+git clone https://github.com/altryne/wake-dive.git && cd wake-dive
+./scripts/build_app.sh --install
+open /Applications/WakeDive.app
+```
 
 - Set `CODESIGN_ID` and `CODESIGN_KEYCHAIN` to sign with your own identity, so Accessibility stays approved across rebuilds.
 - Set `BUNDLE_TFLITE=1` only if you're bringing a custom non-MixedNet `.tflite` model.

@@ -85,7 +85,7 @@ xcrun stapler staple "$FINAL_DMG"
 
 echo "=== Release artifacts ==="
 ls -lh "$FINAL_DMG" "$FINAL_ZIP"
-shasum -a 256 "$FINAL_DMG" "$FINAL_ZIP" > "$OUT_DIR/SHA256SUMS.txt"
+(cd "$OUT_DIR" && shasum -a 256 "$(basename "$FINAL_DMG")" "$(basename "$FINAL_ZIP")") > "$OUT_DIR/SHA256SUMS.txt"
 cat "$OUT_DIR/SHA256SUMS.txt"
 
 if [ "$PUBLISH" -eq 1 ]; then
