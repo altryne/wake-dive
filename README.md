@@ -5,23 +5,54 @@
 <h1 align="center">Wake Dive</h1>
 
 <p align="center">
-  <strong>Say "Hey Skydive." Keep your hands where they are.</strong><br>
-  A tiny, fully local wake word for OpenAI Skydive on your Mac.
+  <strong>Say “Hey Skydive” to start voice mode on Windows or macOS.</strong><br>
+  Wake Dive listens for the phrase locally, from the Windows system tray or the Mac menu bar.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0D5BFF?style=flat-square" alt="macOS 14+ on Apple Silicon">
-  <img src="https://img.shields.io/badge/app-~3.1%20MB-1AB2FF?style=flat-square" alt="App bundle: about 3.1 MB">
-  <img src="https://img.shields.io/badge/model-60.9%20KB%20INT8-1AB2FF?style=flat-square" alt="Wake-word model: 60.9 KB INT8">
-  <img src="https://img.shields.io/badge/engine%20CPU%20(M4)-0.016%25%20of%201%20core-0A8F5B?style=flat-square" alt="Engine CPU on M4: 0.016% of 1 core">
+  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-232023?style=flat-square" alt="macOS 14+ on Apple Silicon">
+  <img src="https://img.shields.io/badge/Windows-x64-232023?style=flat-square" alt="Windows x64">
+  <img src="https://img.shields.io/badge/model-60.9%20KB%20INT8-dc1f3a?style=flat-square" alt="Wake-word model: 60.9 KB INT8">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555?style=flat-square" alt="License: Apache-2.0"></a>
 </p>
 
-The whole point of Skydive is controlling your computer with no hands. Then it disconnects, and you have to reach over and hit `⌃Space`, or hunt for a tiny mic icon, to get your hands-free assistant back.
+## Wake Dive 0.5 for Windows and macOS
 
-So we built Wake Dive. Say **"Hey Skydive"** and you're back in voice mode. It lives in your menu bar, and all the listening happens on your Mac.
+The [Blood](https://github.com/anomalyco/blood) rewrite is in [PR #1](https://github.com/altryne/wake-dive/pull/1). To try it now, check out the preview branch and follow the build instructions for your computer.
 
-## You won't notice it running
+```sh
+git clone --branch windows-blood https://github.com/altryne/wake-dive.git
+cd wake-dive
+```
+
+- **Windows x64** · Run `cd windows`, then [build the tray app and train Voice Match](https://github.com/altryne/wake-dive/blob/054ca05f8fd5cfb9fd0a69c431614fc738b1b596/windows/README.md#build-from-source).
+- **macOS 14+ on Apple Silicon** · [Build the menu bar app with Blood](https://github.com/altryne/wake-dive/blob/054ca05f8fd5cfb9fd0a69c431614fc738b1b596/README.md#try-wake-dive-05).
+- **Both computers in the same room?** Train your voice on each device. Enable LAN coordination on both so recent keyboard and mouse activity helps decide which computer answers. Voiceprints stay on each device.
+
+On an M4 Mac mini, Blood took **35.2% less processing time** than the original C++ engine on 50 minutes of synthetic audio. [See the three optimization passes](https://github.com/altryne/wake-dive/blob/054ca05f8fd5cfb9fd0a69c431614fc738b1b596/BLOOD.md) or [check the benchmark](https://github.com/altryne/wake-dive/blob/054ca05f8fd5cfb9fd0a69c431614fc738b1b596/BENCHMARK.md).
+
+[![Wake Dive rewritten in Blood. Three optimization passes brought processing time from 111.06 to 4.36 milliseconds per minute of audio on the M4.](https://raw.githubusercontent.com/altryne/wake-dive/054ca05f8fd5cfb9fd0a69c431614fc738b1b596/assets/blood-three-passes.gif)](https://github.com/altryne/wake-dive/blob/054ca05f8fd5cfb9fd0a69c431614fc738b1b596/BLOOD.md)
+
+## Published Mac release
+
+The current download is **v0.1.0 for Apple Silicon**. It predates the Blood rewrite. For Windows, use the [0.5 preview](#wake-dive-05-for-windows-and-macos).
+
+1. Download **[WakeDive-0.1.0-arm64.dmg](https://github.com/altryne/wake-dive/releases/download/v0.1.0/WakeDive-0.1.0-arm64.dmg)** (`~2 MB`, signed and notarized by Apple). Or browse [Releases](https://github.com/altryne/wake-dive/releases/latest) for the `.zip` and SHA-256 checksums.
+2. Open the `.dmg`, drag **Wake Dive** into **Applications**, and launch it.
+
+On first launch, macOS may request these permissions.
+
+- **Microphone**, to hear you.
+- **Accessibility**, to open Skydive and switch it to voice. Click **Enable** and a small floating window lets you drag the Wake Dive icon straight into System Settings.
+- **Speech Recognition** (optional), for the on-device double-check.
+- **Local Network** (optional), if you use more than one Mac.
+
+You'll see the standard orange mic indicator in the menu bar whenever Wake Dive is listening. That's macOS doing its job.
+
+<details>
+<summary><strong>How the published Mac version works</strong></summary>
+
+### Resource use on macOS
 
 An always-on listener has no business showing up in Activity Monitor. We trained a custom wake-word model with just `26,049` parameters, small enough to fit in L1 cache, then wrote an ARM64 NEON engine (`vdotq_s32`) to run it. Apple Accelerate (`vDSP`) handles the audio math. There's no Python, Electron, or TFLite runtime.
 
@@ -37,9 +68,9 @@ An always-on listener has no business showing up in Activity Monitor. We trained
 
 <sub>Engine runs cover 10,000 inferences. Live mic was measured with <code>wakedive-cli</code> over 10 s, ungated, with a <code>4096</code>-frame buffer. The baseline comes from an earlier <code>wakedive-cli</code> check.</sub>
 
-## Only you, only when you mean it
+### Voice Match and wake detection
 
-**Your voice only (optional).** Turn on Voice Match and other people saying "Hey Skydive" get ignored. Click **Set up…** and record the phrase five times.
+**Your voice only (optional).** Turn on Voice Match to reduce activations by other speakers. It can make mistakes. Click **Set up…** and record the phrase five times.
 
 - It uses [3D-Speaker](https://github.com/modelscope/3D-Speaker)'s `CAM++` Core ML model (INT8 weights, FP32 compute), a one-time `6.55 MB` download from the [`models-v1`](https://github.com/altryne/wake-dive/releases/tag/models-v1) release, verified by SHA-256.
 - Matching takes `~3-6 ms` on CPU (`4.1 ms` on M4), alongside the speech check. It loads only when needed and uses `0%` CPU at idle.
@@ -53,9 +84,9 @@ An always-on listener has no business showing up in Activity Monitor. We trained
 
 **Closed when you're away.** The mic shuts off completely (`0%` audio CPU) when your Mac sleeps, or when the display is off, locked, or switched away.
 
-**Your audio stays put.** Nothing is ever uploaded. The app's only internet request is that optional Voice Match download.
+**Local detection.** Wake Dive processes audio on the device. After activation, Skydive handles microphone and screen sharing.
 
-## It also stays out of your way
+### Microphone and menu bar
 
 - **Plays nice with other apps.** The mic closes while Skydive talks or another app is recording. Dictation apps like Hex that keep the mic warm get a one-click **Ignore**, and Codex's `com.openai.codex.system-audio-spectrum` is ignored automatically.
 - **Leaves your AirPods in full stereo.** It listens on the built-in mic, or on a Mac mini, your default non-Bluetooth external mic.
@@ -63,29 +94,15 @@ An always-on listener has no business showing up in Activity Monitor. We trained
 - **Can skip silence.** An optional gate keeps a `0.85 s` pre-roll so your first syllable survives. It's off by default because listening is already so cheap.
 - **Has almost no UI.** No Dock icon, no idle timers. The level meter only updates while the popover is open.
 
-## Install
-
-Requires **macOS 14.0+ on Apple Silicon**.
-
-1. Download **[WakeDive-0.1.0-arm64.dmg](https://github.com/altryne/wake-dive/releases/download/v0.1.0/WakeDive-0.1.0-arm64.dmg)** (`~2 MB`, signed and notarized by Apple). Or browse [Releases](https://github.com/altryne/wake-dive/releases/latest) for the `.zip` and SHA-256 checksums.
-2. Open the `.dmg`, drag **Wake Dive** into **Applications**, and launch it.
-
-On first launch, macOS asks for:
-
-- **Microphone**, to hear you.
-- **Accessibility**, to open Skydive and switch it to voice. Click **Enable** and a small floating window lets you drag the Wake Dive icon straight into System Settings.
-- **Speech Recognition** (optional), for the on-device double-check.
-- **Local Network** (optional), if you use more than one Mac.
-
-You'll see the standard orange mic indicator in the menu bar whenever Wake Dive is listening. That's macOS doing its job.
+</details>
 
 <details>
-<summary><strong>Build from source (signing, custom models, releases)</strong></summary>
+<summary><strong>Build the Mac app from the main branch</strong></summary>
 
 Requires Xcode Command Line Tools (`swift`).
 
 ```bash
-git clone https://github.com/altryne/wake-dive.git && cd wake-dive
+git clone --branch main https://github.com/altryne/wake-dive.git && cd wake-dive
 ./scripts/build_app.sh --install
 open /Applications/WakeDive.app
 ```
