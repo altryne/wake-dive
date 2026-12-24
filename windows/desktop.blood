@@ -1,0 +1,176 @@
+namespace wakedive
+
+// Native x64 window, notification area and common controls.
+extern service UI {
+    fn stock(n: i32) -> u64 = "GetStockObject"
+    fn ink(dc: u64, color: u32) -> u32 = "SetDCBrushColor"
+    fn select(dc: u64, obj: u64) -> u64 = "SelectObject"
+    fn round(dc: u64, x: i32, y: i32, right: i32, bottom: i32, w: i32, height: i32) -> i32 = "RoundRect"
+    fn fg(dc: u64, color: u32) -> u32 = "SetTextColor"
+    fn bg(dc: u64, color: u32) -> u32 = "SetBkColor"
+    fn id(h: u64) -> i32 = "GetDlgCtrlID"
+    fn label(h: u64, @ptr mut text: [u16], size: i32) -> i32 = "GetWindowTextW"
+    fn draw(dc: u64, @ptr text: [u16], count: i32, @ptr rect: [i32], flags: u32) -> i32 = "DrawTextW"
+    fn transparent(dc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn focus_rect(dc: u64, @ptr rect: [i32]) -> i32 = "DrawFocusRect"
+    @c_symbol("wake_window") fn callback() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i64>
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn register(@ptr cls: [u64]) -> u16 = "RegisterClassExW"
+    fn controls(@ptr opts: [u32]) -> i32 = "InitCommonControlsEx"
+    fn cursor(module: u64, id: u64) -> u64 = "LoadCursorW"
+    fn create(ex: u32, @ptr cls: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, id: u64, module: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy(h: u64) -> i32 = "DestroyWindow"
+    fn show(h: u64, mode: i32) -> i32 = "ShowWindow"
+    fn child(h: u64, id: i32) -> u64 = "GetDlgItem"
+    fn enable(h: u64, enabled: i32) -> i32 = "EnableWindow"
+    fn text(h: u64, @ptr s: [u16]) -> i32 = "SetWindowTextW"
+    fn message(h: u64, m: u32, w: u64, l: u64) -> i64 = "SendMessageW"
+    fn string(h: u64, m: u32, w: u64, @ptr s: [u16]) -> i64 = "SendMessageW"
+    fn post(h: u64, m: u32, w: u64, l: u64) -> i32 = "PostMessageW"
+    fn def(h: u64, m: u32, w: u64, l: u64) -> i64 = "DefWindowProcW"
+    fn peek(@ptr mut msg: [u64], h: u64, first: u32, last: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn dialog(h: u64, @ptr mut msg: [u64]) -> i32 = "IsDialogMessageW"
+    fn translate(@ptr msg: [u64]) -> i32 = "TranslateMessage"
+    fn dispatch(@ptr msg: [u64]) -> i64 = "DispatchMessageW"
+    fn wait(count: u32, @ptr handles: [u64], ms: u32, mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx"
+    fn notify(op: u32, @ptr data: [u64]) -> i32 = "Shell_NotifyIconW"
+    fn taskbar(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW"
+    fn icon(instance: u64, width: i32, height: i32, planes: u8, bits: u8, @ptr mask: [u8], @ptr colors: [u32]) -> u64 = "CreateIcon"
+    fn drop_icon(icon: u64) -> i32 = "DestroyIcon"
+    fn font(height: i32, width: i32, angle: i32, rotation: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, precision: u32, clip: u32, quality: u32, pitch: u32, @ptr family: [u16]) -> u64 = "CreateFontW"
+    fn delete(obj: u64) -> i32 = "DeleteObject"
+    fn popup() -> u64 = "CreatePopupMenu"
+    fn add(menu: u64, flags: u32, id: u64, @ptr label: [u16]) -> i32 = "AppendMenuW"
+    fn position(@ptr mut point: [i32]) -> i32 = "GetCursorPos"
+    fn track(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, owner: u64, rect: u64) -> u32 = "TrackPopupMenu"
+    fn drop_menu(menu: u64) -> i32 = "DestroyMenu"
+    fn box(h: u64, @ptr s: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW"
+    fn adjust(@ptr mut rect: [i32], style: u32, menu: i32, ex: u32) -> i32 = "AdjustWindowRectEx"
+    fn metrics(index: i32) -> i32 = "GetSystemMetrics"
+    fn inputs() -> u32 = "waveInGetNumDevs"
+    fn caps(id: u64, @ptr mut info: [u16], size: u32) -> u32 = "waveInGetDevCapsW"
+    fn get(key: u64, @ptr sub: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u16], @ptr mut size: [u32]) -> i32 = "RegGetValueW"
+    fn set(key: u64, @ptr sub: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], size: u32) -> i32 = "RegSetKeyValueW"
+    fn remove(key: u64, @ptr sub: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
+    fn filter(h: u64, msg: u32, action: u32, detail: u64) -> i32 = "ChangeWindowMessageFilterEx"
+}
+
+// Keep model and capture state in the message loop. A window procedure can
+// be called recursively while a control sends a synchronous notification.
+priv const ACTION: u32 = 0x8001
+priv const TRAY: u32 = 0x8002
+priv const REVEAL: u32 = 0x8003
+priv const CLASS_NAME: str = "WakeDive.Settings.v2"
+
+@c_fn("wake_window")
+pub fn wake_window(h: u64, m: u32, w: u64, l: u64) -> i64 {
+    provide { UI } {
+        if m == 0x14 { paint_base(w)
+            return 1
+        }
+        if m == 0x2b && l != 0 {
+            provide { std.Unsafe } { paint_button(l) }
+            return 1
+        }
+        if m == 0x138 || m == 0x135 { return colors(w, UI.id(l)) }
+        if m == 0x10 || (m == 0x112 && (w & 0xfff0) == 0xf020) {
+            let _ = UI.show(h, 0)
+            return 0
+        }
+        if m == 0x111 {
+            let _ = UI.post(h, ACTION, w & 65535, w >> 16)
+            return 0
+        }
+        if m == 0x114 {
+            let _ = UI.post(h, ACTION, UI.id(l).to_u64(), 0)
+            return 0
+        }
+        if m == REVEAL || m == TRAY {
+            let _ = UI.post(h, ACTION, if m == REVEAL { 110 } else { 120 }, l)
+            return 0
+        }
+        // Explorer can broadcast TaskbarCreated synchronously on restart.
+        if m >= 0xc000 && m == UI.taskbar(wide("TaskbarCreated")) {
+            let _ = UI.post(h, ACTION, 121, 0)
+            return 0
+        }
+        UI.def(h, m, w, l)
+    }
+}
+
+priv fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+
+priv fn alert(h: u64, s: str) needs { UI } {
+    let _ = UI.box(h, wide(s), wide("Wake Dive"), 0x30)
+}
+
+priv fn window(icon: u64) -> u64 needs { UI, Win, std.Unsafe } {
+    let common: [u32; 2] = [8, 0x0c]
+    if UI.controls(common) == 0 { return 0 }
+    let name = wide(CLASS_NAME)
+    let address = Win.alloc(64, name.len() * 2)
+    if address == 0 { return 0 }
+    defer { let _ = Win.free(address) }
+    for i in 0..name.len() { std.ffi.MutPtr.from_raw<u16>(address).write_at(i, name[i]) }
+    let instance = UI.module(0)
+    let cls: [u64; 10] = [80, UI.callback().raw(), 0, instance, icon, UI.cursor(0, 32512), 16, 0, address, icon]
+    if UI.register(cls) == 0 { return 0 }
+    let style: u32 = 0x02ca0000
+    let r: [i32; 4] = [0, 0, 736, 574]
+    let _ = UI.adjust(mut r, style, 0, 0)
+    let width = r[2] - r[0]
+    let height = r[3] - r[1]
+    let h = UI.create(0, name, wide("Wake Dive"), style, std.num.max(0, (UI.metrics(0) - width) / 2), std.num.max(0, (UI.metrics(1) - height) / 2), width, height, 0, 0, instance, 0)
+    // Only reveal and Explorer restart notifications cross integrity levels.
+    let _ = UI.filter(h, REVEAL, 1, 0)
+    h
+}
+
+priv fn wave_icon(active: bool) -> u64 needs { UI } {
+    let pixels: Vec<u32> = []
+    let mask: Vec<u8> = []
+    let bars: [i32; 5] = [4, 8, 12, 7, 4]
+    for y in 0..32 {
+        for x in 0..32 {
+            let dx = (2 * x.to_i32() - 31).abs()
+            let dy = (2 * y.to_i32() - 31).abs()
+            let color: u32 = if active { 0xff00796c } else { 0xff314563 }
+            if x >= 4 && x <= 27 && (x - 4) % 5 < 4 && dy < bars[(x - 4) / 5] * 2 { color = 0xffffffff }
+            if dx * dx + dy * dy > 1000 { color = 0 }
+            pixels.push(color)
+        }
+        for _ in 0..4 { mask.push(0) }
+    }
+    UI.icon(UI.module(0), 32, 32, 1, 32, mask, pixels)
+}
+
+// NOTIFYICONDATAW is 976 bytes on x64. szTip starts at byte 40.
+priv fn tray_icon(h: u64, icon: u64, op: u32, status: str) -> bool needs { UI } {
+    let tip = wide("Wake Dive  |  $status")
+    let data: Vec<u64> = [976, h, 0x700000001, TRAY.to_u64(), icon]
+    for i in 0..117 {
+        let packed: u64 = 0
+        for j in 0..4 {
+            let n = i * 4 + j
+            if n < tip.len() && n < 127 { packed |= tip[n].to_u64() << (j * 16) }
+        }
+        data.push(packed)
+    }
+    UI.notify(op, data) != 0
+}
+
+priv fn tray_menu(h: u64, listening: bool) -> u64 needs { Win, UI } {
+    let menu = UI.popup()
+    defer { let _ = UI.drop_menu(menu) }
+    let _ = UI.add(menu, 0, 110, wide("Wake Dive settings"))
+    let _ = UI.add(menu, 0, 101, wide(if listening { "Pause listening" } else { "Start listening" }))
+    let _ = UI.add(menu, 0, 102, wide("Wake Skydive (voice + screen sharing)"))
+    let _ = UI.add(menu, 0x800, 0, wide(""))
+    let _ = UI.add(menu, 0, 109, wide("Quit Wake Dive"))
+    let pt: [i32; 2] = [0, 0]
+    let _ = UI.position(mut pt)
+    let _ = Win.focus(h)
+    let item = UI.track(menu, 0x182, pt[0], pt[1], 0, h, 0)
+    let _ = UI.post(h, 0, 0, 0)
+    item.to_u64()
+}

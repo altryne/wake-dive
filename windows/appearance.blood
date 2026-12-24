@@ -1,0 +1,72 @@
+namespace wakedive
+
+// GDI COLORREF values are BGR. System controls keep their native keyboard,
+// focus and accessibility behavior. Only the action buttons are owner drawn.
+priv const NAVY: u32 = 0x382418
+priv const PAPER: u32 = 0xf8f6f3
+priv const MINT: u32 = 0xc5ead2
+priv const TEXT: u32 = 0x402b1d
+priv const MUTED: u32 = 0x806853
+priv const TEAL: u32 = 0x716400
+
+priv fn block(dc: u64, color: u32, x: i32, y: i32, w: i32, height: i32, radius: i32) needs { UI } {
+    let old = UI.select(dc, UI.stock(18))
+    let pen = UI.select(dc, UI.stock(8))
+    let prev = UI.ink(dc, color)
+    let _ = UI.round(dc, x, y, x + w + 1, y + height + 1, radius, radius)
+    let _ = UI.ink(dc, prev)
+    let _ = UI.select(dc, pen)
+    let _ = UI.select(dc, old)
+}
+
+priv fn paint_base(dc: u64) needs { UI } {
+    block(dc, PAPER, 0, 0, 736, 574, 0)
+    block(dc, NAVY, 0, 0, 736, 108, 0)
+    let heights: [i32; 7] = [10, 22, 36, 18, 46, 28, 14]
+    for i in 0..7 { block(dc, MINT, 30 + i.to_i32() * 7, 54 - heights[i] / 2, 4, heights[i], 4) }
+    block(dc, 0xffffff, 20, 128, 341, 360, 24)
+    block(dc, 0xffffff, 375, 128, 341, 208, 24)
+    block(dc, 0xffffff, 375, 350, 341, 138, 24)
+}
+
+priv fn colors(dc: u64, id: i32) -> i64 needs { UI } {
+    let top = id == 201 || id == 202
+    let bg: u32 = if top { NAVY } else if id == 212 { PAPER } else { 0xffffff }
+    let fg: u32 = if id == 201 { 0xffffff } else if id == 202 { MINT }
+        else if id == 208 || id == 219 { TEAL }
+        else if id == 209 || id == 210 || id == 212 || id == 215 || id == 217 { MUTED } else { TEXT }
+    let _ = UI.fg(dc, fg)
+    let _ = UI.bg(dc, bg)
+    let _ = UI.ink(dc, bg)
+    UI.stock(18).to_i64()
+}
+
+priv fn paint_button(addr: u64) needs { UI, std.Unsafe } {
+    let info = std.ffi.Ptr.from_raw<u32>(addr)
+    if info.read() != 4 { return }
+    let id = info.read_at(1)
+    let state = info.read_at(4)
+    let h = std.ffi.Ptr.from_raw<u64>(addr + 24).read()
+    let dc = std.ffi.Ptr.from_raw<u64>(addr + 32).read()
+    let width = info.read_at(12).to_i32()
+    let height = info.read_at(13).to_i32()
+    let primary = id == 101
+    let secondary = id == 102 || id == 114
+    let canvas: u32 = if primary { NAVY } else if id == 102 || id == 109 || id == 112 { PAPER } else { 0xffffff }
+    let down = (state & 1) != 0
+    let disabled = (state & 4) != 0
+    let fill: u32 = if disabled { 0xf5f4f2 } else if down { 0xc7d8cd } else if primary { MINT }
+        else if secondary { 0xe7f5e9 } else { 0xf5f1ed }
+    block(dc, canvas, 0, 0, width, height, 0)
+    block(dc, fill, 0, 0, width, height, 14)
+    let label: Vec<u16> = []
+    for _ in 0..80 { label.push(0) }
+    let n = UI.label(h, mut label.items.slice_mut(0, 80), 80)
+    let font = UI.message(h, 0x31, 0, 0)
+    let old = UI.select(dc, font.to_u64())
+    let _ = UI.transparent(dc, 1)
+    let _ = UI.fg(dc, if disabled { 0x998f85 } else if secondary { TEAL } else { TEXT })
+    let _ = UI.draw(dc, label, n, [0, 0, width, height], 0x825)
+    if (state & 16) != 0 { let _ = UI.focus_rect(dc, [4, 4, width - 4, height - 4]) }
+    let _ = UI.select(dc, old)
+}

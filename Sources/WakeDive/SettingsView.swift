@@ -204,9 +204,10 @@ struct SettingsView: View {
                     .controlSize(.small)
             } else {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Voice Match")
+                    Toggle("Voice Match", isOn: $settings.config.requireVoiceMatch)
                         .font(.subheadline)
-                    Text("Only let your voice wake Skydive")
+                        .controlSize(.small)
+                    Text(settings.config.requireVoiceMatch ? "Set up to enable voice wakes" : "Anyone nearby can wake Skydive")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -305,7 +306,7 @@ struct SettingsView: View {
                 .padding(.leading, 18)
             }
             Toggle("Pause when display is off or locked", isOn: $settings.config.pauseWhenDisplayOff)
-            Toggle("Coordinate across Macs on LAN", isOn: $settings.config.coordinateAcrossMacs)
+            Toggle("Coordinate across devices on LAN", isOn: $settings.config.coordinateAcrossMacs)
             if settings.config.coordinateAcrossMacs {
                 HStack {
                     Text("Active input window")

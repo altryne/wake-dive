@@ -1,0 +1,37 @@
+namespace wake
+
+// WDV1. Higher-priority armed peers get a chance to verify. A fresh
+// claim suppresses a wake even if its sender subsequently locks.
+@export("wd_outranks")
+pub fn ffi_outranks(my_idle: f64, my_db: f32, idle: f64, db: f32, window: f64, earlier_id: i32) -> i32 {
+    outranks(my_idle, my_db, idle, db, window, earlier_id)
+}
+
+pub fn outranks(my_idle: f64, my_db: f32, idle: f64, db: f32, window: f64, earlier_id: i32) -> i32 {
+    if (idle <= window) != (my_idle <= window) { return if idle <= window { 1 } else { 0 } }
+    if (idle - my_idle).abs() > 120.0 { return if idle < my_idle { 1 } else { 0 } }
+    if (db - my_db).abs() > 3.0 { return if db > my_db { 1 } else { 0 } }
+    earlier_id
+}
+
+@export("wd_peer_action")
+pub fn ffi_peer_action(age: f64, claimed: i32, armed: i32, outranks_local: i32, dormant_yield: i32) -> i32 {
+    peer_action(age, claimed, armed, outranks_local, dormant_yield)
+}
+
+pub fn peer_action(age: f64, claimed: i32, armed: i32, outranks_local: i32, dormant_yield: i32) -> i32 {
+    if age <= 5.0 && claimed != 0 { return 3 }
+    if age <= 2.5 && armed != 0 && outranks_local != 0 { return 2 }
+    if age <= 3.0 && dormant_yield != 0 { return 1 }
+    0
+}
+
+test "recent activity, microphone level and stable ID select a single device" {
+    assert outranks(1801.0, -5.0, 1799.0, -45.0, 1800.0, 0) == 1
+    assert outranks(15.0, -27.0, 35.0, -20.0, 1800.0, 0) == 1
+    assert outranks(10.0, -20.0, 10.0, -20.0, 1800.0, 0) == 0
+    assert peer_action(4.0, 1, 0, 0, 0) == 3
+    assert peer_action(6.0, 1, 0, 0, 0) == 0
+    assert peer_action(1.0, 0, 1, 1, 0) == 2
+    assert peer_action(1.0, 0, 0, 0, 1) == 1
+}

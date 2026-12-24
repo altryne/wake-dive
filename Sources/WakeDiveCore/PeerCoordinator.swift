@@ -1,3 +1,4 @@
+import BloodWake
 import Darwin
 import Foundation
 import IOKit
@@ -118,6 +119,10 @@ public struct LocalPeerStatus {
 
 /// Pure, deterministic election rules shared by the active fast path and dormant LAN probe.
 public enum PeerElection {
+    public static func peakRmsDb(_ pcm: [Int16]) -> Float {
+        wd_peer_db(pcm, pcm.count)
+    }
+
     /// Returns true if `peer` strictly outranks `self` for handling a simultaneous wake.
     public static func peerOutranksSelf(
         myID: String,
@@ -129,22 +134,8 @@ public enum PeerElection {
         if !peer.displayAvailable {
             return false
         }
-        let myActive = myIdle <= activeWindowSeconds
-        let peerActive = peer.idleSeconds <= activeWindowSeconds
-        if peerActive != myActive {
-            return peerActive
-        }
-        // Within the same tier (both active or both dormant), prefer the Mac touched more
-        // recently when the gap is > 2 min; otherwise prefer the louder (closer) microphone.
-        let idleGap = abs(peer.idleSeconds - myIdle)
-        if idleGap > 120.0 {
-            return peer.idleSeconds < myIdle
-        }
-        let dbGap = abs(peer.peakRmsDb - myPeakDb)
-        if dbGap > 3.0 {
-            return peer.peakRmsDb > myPeakDb
-        }
-        return peer.deviceID < myID
+        return wd_outranks(myIdle, myPeakDb, peer.idleSeconds, peer.peakRmsDb,
+                            activeWindowSeconds, peer.deviceID < myID ? 1 : 0) == 1
     }
 
     public static func decide(
@@ -160,7 +151,7 @@ public enum PeerElection {
         for snap in peers {
             let age = now - snap.receivedAt
             let m = snap.message
-            if age <= 5.0 && (m.skydiveListening || m.recentlyClaimed || m.kind == .claim) {
+            if wd_peer_action(age, (m.skydiveListening || m.recentlyClaimed || m.kind == .claim) ? 1 : 0, 0, 0, 0) == 3 {
                 return .suppress(reason: "peer \(m.deviceID.prefix(6)) already triggered Skydive")
             }
         }
@@ -170,7 +161,7 @@ public enum PeerElection {
         for snap in peers {
             let age = now - snap.receivedAt
             let m = snap.message
-            guard age <= 2.5, (m.kind == .armed || m.currentlyVerifying), m.kind != .cancel else { continue }
+            guard wd_peer_action(age, 0, ((m.kind == .armed || m.currentlyVerifying) && m.kind != .cancel) ? 1 : 0, 1, 0) == 2 else { continue }
             if peerOutranksSelf(
                 myID: myID,
                 myIdle: myIdle,
@@ -206,7 +197,7 @@ public enum PeerElection {
             for snap in peers {
                 let age = now - snap.receivedAt
                 let m = snap.message
-                if age <= 3.0 && m.displayAvailable && m.idleSeconds <= activeWindowSeconds {
+                if wd_peer_action(age, 0, 0, 0, (m.displayAvailable && m.idleSeconds <= activeWindowSeconds) ? 1 : 0) == 1 {
                     return .suppress(reason: "peer \(m.deviceID.prefix(6)) was active \(Int(m.idleSeconds))s ago")
                 }
             }

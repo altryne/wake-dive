@@ -1,0 +1,124 @@
+namespace wakedive
+
+priv struct Voiceprint {
+    sum: Vec<f32>
+    count: u32
+}
+
+priv fn empty_print() -> Voiceprint { Voiceprint { sum: [], count: 0 } }
+
+// Windows DPAPI blobs are scoped to the signed-in user. The only plaintext
+// stored in the profile is a count and a sum of normalized embeddings.
+priv fn seal(words: [u16], reading: bool) -> Vec<u16> needs { Win, std.Unsafe } {
+    if words.len() == 0 || words.len() > 4096 { return [] }
+    let addr = Win.alloc(64, words.len() * 2)
+    if addr == 0 { return [] }
+    let ptr = std.ffi.MutPtr.from_raw<u16>(addr)
+    defer {
+        for i in 0..words.len() { ptr.write_at(i, 0) }
+        let _ = Win.free(addr)
+    }
+    for i in 0..words.len() { ptr.write_at(i, words[i]) }
+    let src: [u64; 2] = [words.len() * 2, addr]
+    let dst: [u64; 2] = [0, 0]
+    let ok = if reading { Win.decrypt(src, 0, 0, 0, 0, 1, mut dst) } else { Win.protect(src, 0, 0, 0, 0, 1, mut dst) }
+    if ok == 0 { return [] }
+    defer { let _ = Win.local_free(dst[1]) }
+    let n = dst[0] & 0xffffffff
+    if n > 8192 || n % 2 != 0 { return [] }
+    let out: Vec<u16> = []
+    let buffer = std.ffi.MutPtr.from_raw<u16>(dst[1])
+    for i in 0..(n / 2) {
+        out.push(std.ffi.Ptr.from_raw<u16>(dst[1]).read_at(i))
+        buffer.write_at(i, 0)
+    }
+    out
+}
+
+priv fn profile() -> Voiceprint needs { UI, Win, std.Unsafe } {
+    let data: Vec<u16> = []
+    for _ in 0..4096 { data.push(0) }
+    let size: [u32; 1] = [8192]
+    if UI.get(USER, wide(PREFS), wide("CAMPlusV1"), 8, 0, mut data.items.slice_mut(0, 4096), mut size) != 0 ||
+        size[0] > 8192 || size[0] % 2 != 0 { return empty_print() }
+    let values = seal(data[..size[0].to_u64() / 2], true)
+    if values.len() != 1026 || values[0] != 1 || values[1] == 0 || values[1] > 100 { return empty_print() }
+    let v = empty_print()
+    v.count = values[1].to_u32()
+    for j in 0..512 {
+        let x = std.f32.from_bits(values[2 + j * 2].to_u32() | (values[3 + j * 2].to_u32() << 16))
+        if !x.is_finite() { return empty_print() }
+        v.sum.push(x)
+    }
+    v
+}
+
+priv fn add_sample(mut v: Voiceprint, sample: [f32]) -> bool needs { UI, Win, std.Unsafe } {
+    if sample.len() != 512 || v.count >= 100 { return false }
+    if v.count > 0 && wake.matches(wake.cosine(v.sum, sample), 0.34) == 0 { return false }
+    let next: Vec<f32> = []
+    let words: Vec<u16> = [1, (v.count + 1).to_u16()]
+    for i in 0..512 {
+        let x = if v.count == 0 { sample[i] } else { v.sum[i] + sample[i] }
+        next.push(x)
+        words.push(x.to_bits().to_u16())
+        words.push((x.to_bits() >> 16).to_u16())
+    }
+    let data = seal(words, false)
+    if data.is_empty() || UI.set(USER, wide(PREFS), wide("CAMPlusV1"), 3, data, (data.len() * 2).to_u32()) != 0 { return false }
+    v.sum = next
+    v.count += 1
+    true
+}
+
+priv fn trim_voice(samples: [i16]) -> Vec<i16> {
+    let bounds: [u64; 2] = [0, 0]
+    let levels: [f32; 2] = [0.0, 0.0]
+    wake.voice_bounds(samples, mut bounds, mut levels)
+    if bounds[1] < bounds[0] + 4800 { return [] }
+    let result: Vec<i16> = []
+    for i in bounds[0]..bounds[1] { result.push(samples[i]) }
+    result
+}
+
+priv fn remember(mut clip: Vec<i16>, bytes: [u8]) {
+    let n = bytes.len() / 2
+    if clip.len() + n > 32000 {
+        let drop = clip.len() + n - 32000
+        clip.copy_within(0, drop, clip.len() - drop)
+        clip.truncate(clip.len() - drop)
+    }
+    for i in 0..n { clip.push(wake.half(bytes, 2 * i).to_i16()) }
+}
+
+priv fn forget(mut clip: Vec<i16>) {
+    std.mem.volatile_zero_slice(mut clip)
+    clip.clear()
+}
+
+priv fn verified(v: Voiceprint, probe: [f32], threshold: u64) -> bool {
+    v.count >= 3 && v.sum.len() == 512 && probe.len() == 512 &&
+        wake.matches(wake.cosine(v.sum, probe), wake.voice_cutoff(threshold.to_f32() / 100.0)) == 1
+}
+
+test "no speaker acceptance without a complete profile and a valid probe" {
+    let v = empty_print()
+    for _ in 0..512 { v.sum.push(1.0) }
+    v.count = 2
+    assert !verified(v, v.sum, 34)
+    v.count = 3
+    assert verified(v, v.sum, 34)
+    assert !verified(v, [], 34)
+    assert trim_voice([0, 0]).is_empty()
+}
+
+test "encrypted speaker data round trips in memory" {
+    provide { std.Unsafe } {
+        provide { Win } {
+            let encrypted = seal([1, 6, 345, 902], false)
+            assert encrypted.len() > 4
+            let decoded = seal(encrypted, true)
+            assert decoded.len() == 4 && decoded[2] == 345
+        }
+    }
+}

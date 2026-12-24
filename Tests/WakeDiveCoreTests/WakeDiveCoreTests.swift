@@ -1,30 +1,26 @@
-import CMicroFrontend
 import XCTest
 @testable import WakeDiveCore
 
 final class WakeDiveCoreTests: XCTestCase {
     func testRingBufferWraparound() {
-        guard let rb = wd_ring_create(16) else {
-            return XCTFail("wd_ring_create failed")
-        }
-        defer { wd_ring_destroy(rb) }
+        let rb = AudioRing(16)
 
         let a: [Int16] = Array(1...10)
-        XCTAssertEqual(a.withUnsafeBufferPointer { wd_ring_write(rb, $0.baseAddress, 10) }, 10)
-        XCTAssertEqual(wd_ring_available(rb), 10)
+        XCTAssertEqual(a.withUnsafeBufferPointer { rb.write($0.baseAddress, 10) }, 10)
+        XCTAssertEqual(rb.available, 10)
 
         var out1 = [Int16](repeating: 0, count: 6)
-        XCTAssertEqual(out1.withUnsafeMutableBufferPointer { wd_ring_read(rb, $0.baseAddress, 6) }, 6)
+        XCTAssertEqual(out1.withUnsafeMutableBufferPointer { rb.read($0.baseAddress, 6) }, 6)
         XCTAssertEqual(out1, [1, 2, 3, 4, 5, 6])
 
         let b: [Int16] = Array(11...22)
-        XCTAssertEqual(b.withUnsafeBufferPointer { wd_ring_write(rb, $0.baseAddress, 12) }, 12)
-        XCTAssertEqual(wd_ring_available(rb), 16)
+        XCTAssertEqual(b.withUnsafeBufferPointer { rb.write($0.baseAddress, 12) }, 12)
+        XCTAssertEqual(rb.available, 16)
 
         var out2 = [Int16](repeating: 0, count: 16)
-        XCTAssertEqual(out2.withUnsafeMutableBufferPointer { wd_ring_read(rb, $0.baseAddress, 16) }, 16)
+        XCTAssertEqual(out2.withUnsafeMutableBufferPointer { rb.read($0.baseAddress, 16) }, 16)
         XCTAssertEqual(out2, [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22])
-        XCTAssertEqual(wd_ring_available(rb), 0)
+        XCTAssertEqual(rb.available, 0)
     }
 
     func testEnergyGateClosesInSilenceAndOpensOnSpeech() {
@@ -98,10 +94,10 @@ final class WakeDiveCoreTests: XCTestCase {
         let manifest = root.appendingPathComponent("Models/hey_skydive.json")
         try XCTSkipUnless(FileManager.default.fileExists(atPath: manifest.path), "Model manifest missing")
 
-        let engine = try MicroWakeWordEngine(manifestURL: manifest, dylibURL: nil, numThreads: 1)
-        XCTAssertTrue(engine.usingNativeNEON, "Expected bundled MixedNet model to use native NEON backend")
+        let engine = try MicroWakeWordEngine(manifestURL: manifest)
+        XCTAssertEqual(engine.backendName, "blood-mixednet")
         XCTAssertEqual(engine.manifest.wakeWord, "Hey Skydive")
-        XCTAssertEqual(engine.info.feature_size, 40)
+        XCTAssertEqual(engine.stride, 3)
 
         let oneSecSilence = [Int16](repeating: 0, count: 16000)
         for _ in 0..<5 {
@@ -111,38 +107,24 @@ final class WakeDiveCoreTests: XCTestCase {
         }
     }
 
-    func testNativeNEONMatchesTFLiteInterpreter() throws {
-        let root = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let manifest = root.appendingPathComponent("Models/hey_skydive.json")
-        let dylib = root.appendingPathComponent("Vendor/lib/libtensorflowlite_c.dylib")
-        try XCTSkipUnless(FileManager.default.fileExists(atPath: manifest.path), "Model manifest missing")
-        try XCTSkipUnless(FileManager.default.fileExists(atPath: dylib.path), "TFLite dylib not present for parity check")
-
-        let neon = try MicroWakeWordEngine(manifestURL: manifest, dylibURL: nil, numThreads: 1)
-        setenv("WAKEDIVE_FORCE_TFLITE", "1", 1)
-        defer { unsetenv("WAKEDIVE_FORCE_TFLITE") }
-        let tflite = try MicroWakeWordEngine(manifestURL: manifest, dylibURL: dylib, numThreads: 1)
-        XCTAssertTrue(neon.usingNativeNEON)
-        XCTAssertFalse(tflite.usingNativeNEON)
-
-        var state: UInt32 = 0xCAFEBABE
-        var maxDiff: Float = 0
-        for step in 0..<80 {
-            var chunk = [Int16](repeating: 0, count: 480)
-            for i in 0..<480 {
-                state = state &* 1664525 &+ 1013904223
-                let tone = sin(Double(step * 480 + i) * 0.14) * 6000.0
-                let noise = Double(Int32(bitPattern: state) >> 20)
-                chunk[i] = Int16(max(-32768.0, min(32767.0, tone + noise)))
-            }
-            let r1 = chunk.withUnsafeBufferPointer { neon.process(samples: $0) }
-            let r2 = chunk.withUnsafeBufferPointer { tflite.process(samples: $0) }
-            maxDiff = max(maxDiff, abs(r1.lastRawProbability - r2.lastRawProbability))
+    func testBloodChunkingAndReset() throws {
+        let manifest = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Models/hey_skydive.json")
+        let engine = try MicroWakeWordEngine(manifestURL: manifest)
+        let pcm = (0..<16000).map { Int16(truncatingIfNeeded: $0 * 5311) }
+        let all = pcm.withUnsafeBufferPointer { engine.process(samples: $0) }
+        XCTAssertEqual(all.inferencesRun, 32)
+        engine.reset()
+        var count = 0
+        var peak: Float = 0
+        for start in stride(from: 0, to: pcm.count, by: 731) {
+            let chunk = Array(pcm[start..<min(start + 731, pcm.count)])
+            let result = chunk.withUnsafeBufferPointer { engine.process(samples: $0) }
+            count += result.inferencesRun
+            peak = max(peak, result.maxMeanProbability)
         }
-        XCTAssertLessThanOrEqual(maxDiff, 0.008, "NEON MixedNet diverged from TFLite by \(maxDiff)")
+        XCTAssertEqual(count, all.inferencesRun)
+        XCTAssertEqual(peak, all.maxMeanProbability)
     }
 
     func testSpeechVerifierMatchesWakePhrase() {

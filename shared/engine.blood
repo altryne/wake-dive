@@ -1,0 +1,120 @@
+namespace wake
+
+@repr(C)
+pub struct Engine {
+    net: Network
+    front: Frontend
+    decision: Detector
+    partial: [u8; 320]
+    used: u64
+}
+
+@derive(Copy)
+pub struct Result {
+    pub triggered: bool
+    pub highest: f32
+    pub mean: f32
+    pub raw: f32
+    pub count: u64
+}
+
+pub fn engine(model: [u8]) -> Option<Engine> {
+    let .Some(net) = network(model) else { return .None }
+    .Some(Engine { net: net, front: frontend(scale(model, tensor(model, 0), 0).to_f32()),
+        decision: detector(), partial: [0; 320], used: 0 })
+}
+
+pub fn reset(mut e: Engine, warm: bool) {
+    e.decision = detector()
+    for v in mut e.net.history { v = -128 }
+    e.front.row = 0
+    if warm { return }
+    e.front.pending = 0
+    std.mem.volatile_zero_slice(mut e.front.pcm)
+    std.mem.volatile_zero_slice(mut e.front.samples)
+    std.mem.volatile_zero_slice(mut e.front.noise)
+    std.mem.volatile_zero(mut e.partial)
+    e.used = 0
+}
+
+pub fn threshold(value: f32) -> f32 {
+    if value.is_finite() && value >= 0.30 && value <= 0.99 { value } else { 0.96 }
+}
+
+// Both adapters supply little-endian mono PCM16 at 16 kHz. A callback can
+// end in the middle of a 10 ms hop, including during gate pre-roll.
+pub fn process(mut e: Engine, pcm: [u8], cutoff: f32, run: bool) -> Result {
+    process_with_fft(mut e, pcm, cutoff, run, portable_fft)
+}
+
+priv fn process_with_fft(mut e: Engine, pcm: [u8], cutoff: f32, run: bool, transform: |mut Frontend, i64| -> ()) -> Result {
+    let result = Result { triggered: false, highest: 0.0, mean: 0.0, raw: 0.0, count: 0 }
+    e.decision.threshold = threshold(cutoff)
+    e.decision.peak = 0.0
+    let pos: u64 = 0
+    while pos < pcm.len() {
+        let ready = false
+        if e.used == 0 && pcm.len() - pos >= 320 {
+            ready = step_fft(mut e.front, pcm[pos..pos + 320], mut e.net.features, transform)
+            pos += 320
+        } else {
+            let end = std.num.min(pos + 320 - e.used, pcm.len())
+            for i in pos..end {
+                e.partial[e.used] = pcm[i]
+                e.used += 1
+            }
+            pos = end
+            if e.used < 320 { break }
+            ready = step_fft(mut e.front, e.partial, mut e.net.features, transform)
+            e.used = 0
+        }
+        if !run { e.front.row = 0
+            continue
+        }
+        if ready {
+            let raw = infer(mut e.net)
+            if push(mut e.decision, raw) { result.triggered = true }
+            result.count += 1
+            result.raw = raw
+            result.mean = e.decision.last
+            result.highest = e.decision.peak
+        }
+    }
+    result
+}
+
+test "invalid cutoffs revert to the published model default" {
+    assert threshold(std.f32.NAN) == 0.96
+    assert threshold(0.0) == 0.96
+    assert threshold(0.99) == 0.99
+}
+
+test "split at odd PCM byte boundaries and reset a partial hop" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("Models/hey_skydive.tflite")?
+        let .Some(e) = engine(data) else {
+            assert false
+            return
+        }
+        let bytes: [u8; 6400] = [0; 6400]
+        for i in 0..bytes.len() { bytes[i] = (i * 13 + i * i).to_u8() }
+        let all = process(mut e, bytes, 0.96, true)
+        let features = e.net.features
+        let history = e.net.history
+        let noise = e.front.noise
+        reset(mut e, false)
+        let _ = process(mut e, bytes[..319], 0.96, true)
+        reset(mut e, false)
+        let n: u64 = 0
+        let start: u64 = 0
+        while start < bytes.len() {
+            let end = std.num.min(start + 117, bytes.len())
+            n += process(mut e, bytes[start..end], 0.96, true).count
+            start = end
+        }
+        assert n == all.count && e.used == 0
+        for i in 0..features.len() { assert features[i] == e.net.features[i] }
+        for i in 0..history.len() { assert history[i] == e.net.history[i] }
+        for i in 0..noise.len() { assert noise[i] == e.front.noise[i] }
+    }
+}

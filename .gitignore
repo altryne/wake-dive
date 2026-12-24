@@ -21,3 +21,6 @@ Models/*.zip
 training/runs/
 training/samples/
 *.log
+
+.blood/
+Models/*.onnx

@@ -1,0 +1,175 @@
+namespace wakedive
+
+priv fn window_pid(hwnd: u64) -> u32 needs { Win } {
+    let pid: [u32; 1] = [0]
+    let _ = Win.process(hwnd, mut pid)
+    pid[0]
+}
+
+priv fn sky_window() -> u64 needs { Win } {
+    let overlay = std.sys.utf8_to_utf16_nul("OpenAI.Skydive.Overlay")
+    let cls = std.sys.utf8_to_utf16_nul("WinUIDesktopWin32WindowClass")
+    let pid = window_pid(Win.find(0, 0, overlay, 0))
+    if pid == 0 || !is_skydive(pid) { return 0 }
+    let h: u64 = 0
+    for _ in 0..256 {
+        h = Win.find(0, h, cls, 0)
+        if h == 0 { break }
+        if Win.visible(h) != 0 && window_pid(h) == pid { return h }
+    }
+    0
+}
+
+priv fn is_skydive(pid: u32) -> bool needs { Win } {
+    let process = Win.open_process(4096, 0, pid)
+    if process == 0 { return false }
+    defer { let _ = Win.close(process) }
+    let buf: Vec<u16> = []
+    for _ in 0..1024 { buf.push(0) }
+    let n: [u32; 1] = [1024]
+    if Win.family(process, mut n, mut buf.items.slice_mut(0, 1024)) != 0 || n[0] < 2 || n[0] > 1024 { return false }
+    let family = std.utf16.utf16_to_utf8_lossy(buf[..n[0].to_u64() - 1])
+    if family != "OpenAI.Codex_2p2nqsd0c76g0" { return false }
+    n[0] = 1024
+    if Win.image_path(process, 0, mut buf.items.slice_mut(0, 1024), mut n) == 0 || n[0] > 1024 { return false }
+    std.utf16.utf16_to_utf8_lossy(buf[..n[0].to_u64()]).lower().ends_with("\\skydive.exe")
+}
+
+// The settings window requests elevation only for explicit voice actions.
+priv fn request_voice_listener(exe: str, manual: bool) -> bool needs { Win } {
+    if exe.is_empty() { return false }
+    let verb = std.sys.utf8_to_utf16_nul("runas")
+    let path = std.sys.utf8_to_utf16_nul(exe)
+    let args = wide(if manual { "tray-wake" } else { "tray-listen" })
+    Win.run_as(0, verb, path, args, 0, 1) > 32
+}
+
+priv fn target_ready(hwnd: u64, pid: u32) -> bool needs { std.Unsafe, Win } {
+    pid != 0 && hwnd != 0 && interactive() && sky_window() == hwnd &&
+        window_pid(hwnd) == pid && Win.foreground() == hwnd
+}
+
+// SendInput uses the foreground window. Recheck focus before pressing D.
+priv fn voice_key(hwnd: u64, pid: u32) -> bool needs { std.Unsafe, Win } {
+    let blocked: [i32; 6] = [16, 17, 18, 91, 92, 68]
+    for key in blocked {
+        if Win.key_state(key) < 0 { return false }
+    }
+    let down: [u64; 5] = [1, 0x8001d0000, 0, 0, 0]
+    let up: [u64; 5] = [1, 0xa001d0000, 0, 0, 0]
+    let press: [u64; 10] = [1, 0x800200000, 0, 0, 0, 1, 0xa00200000, 0, 0, 0]
+    if !target_ready(hwnd, pid) || Win.keys(1, down, 40) != 1 { return false }
+    defer { let _ = Win.keys(1, up, 40) }
+    Win.sleep(50)
+    if Win.key_state(17) >= 0 || !target_ready(hwnd, pid) { return false }
+    let sent = Win.keys(2, press, 40)
+    Win.sleep(100)
+    sent == 2
+}
+
+priv fn can_toggle(before: i32, after: i32, focused: bool) -> bool {
+    before == 0 && after == 0 && focused
+}
+
+priv fn confirmed(previous: i32, current: i32) -> bool {
+    previous == 2 && current == 2
+}
+
+// The CLI and the tray share this nonblocking launch sequence. The tray
+// pumps messages between checks so Pause and Quit stay available.
+@derive(Copy)
+priv struct Voice {
+    step: u32
+    due: u64
+    attempts: u32
+    h: u64
+    pid: u32
+    previous: i32
+}
+
+priv fn new_voice() -> Voice {
+    Voice { step: 0, due: 0, attempts: 0, h: 0, pid: 0, previous: 0 }
+}
+
+priv fn advance_voice(mut v: Voice, now: u64) -> Option<u8> needs { std.Unsafe, Win, std.sys.Stdio } {
+    if now < v.due { return .None }
+    if !interactive() || Win.admin() == 0 { return .Some(3) }
+    if v.step == 0 {
+        let prior = sky_window()
+        let initial = mic_state(window_pid(prior), false)
+        if initial == 2 { return .Some(0) }
+        if initial == 1 && v.attempts < 5 {
+            v.due = now + 80
+            v.attempts += 1
+            return .None
+        }
+        if initial != 0 || !skydive(true) { return .Some(3) }
+        v.step = 1
+        v.attempts = 0
+        v.due = now + 500
+        return .None
+    }
+    if v.step == 1 {
+        v.h = sky_window()
+        if v.h == 0 {
+            if v.attempts >= 75 { return .Some(3) }
+            v.due = now + 100
+            v.attempts += 1
+            return .None
+        }
+        v.pid = window_pid(v.h)
+        let _ = Win.focus(v.h)
+        v.step = 2
+        v.due = now + 200
+        return .None
+    }
+    if !is_skydive(v.pid) { return .Some(3) }
+    let state = mic_state(v.pid, false)
+    if v.step == 2 {
+        if state != 2 && (!can_toggle(0, state, target_ready(v.h, v.pid)) || !voice_key(v.h, v.pid)) {
+            return .Some(3)
+        }
+        v.step = 3
+        v.attempts = 0
+    } else {
+        if confirmed(v.previous, state) { return .Some(0) }
+        if v.attempts >= 60 { return .Some(4) }
+        v.attempts += 1
+    }
+    v.previous = state
+    v.due = now + 150
+    .None
+}
+
+priv fn voice_result(code: u8) -> str {
+    if code == 0 { return "Skydive is using the microphone." }
+    if code == 4 { return "Voice unconfirmed. Check Skydive." }
+    "Voice blocked. Check focus and mic access."
+}
+
+test "voice toggle requires idle input and verified focus" {
+    assert can_toggle(0, 0, true)
+    assert !can_toggle(0, 0, false)
+    assert !can_toggle(0, 2, true)
+    assert !can_toggle(2, 0, true)
+    assert !can_toggle(0, 1, true)
+    assert !can_toggle(-1, 0, true)
+}
+
+test "only two consecutive Skydive capture samples confirm voice" {
+    assert confirmed(2, 2)
+    for other in [-1i32, 0, 1] {
+        assert !confirmed(2, other)
+        assert !confirmed(other, 2)
+        assert !confirmed(other, other)
+    }
+}
+
+test "reject the listener process and missing windows as voice targets" {
+    provide { std.Unsafe } {
+        provide { Win, std.sys.Host } {
+            assert !is_skydive(std.sys.Process.pid())
+            assert !target_ready(0, 0)
+        }
+    }
+}

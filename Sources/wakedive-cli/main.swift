@@ -40,10 +40,10 @@ func usage() {
     wakedive-cli — offline test & benchmark tool for WakeDiveCore
 
     Usage:
-      wakedive-cli score --model <manifest.json> [--dylib <path>] [--cutoff <float>] [--pad-ms <int>] <wav1> [wav2 ...]
-      wakedive-cli bench --model <manifest.json> [--dylib <path>] [--seconds <int>] [--threads <int>]
+      wakedive-cli score --model <manifest.json> [--cutoff <float>] [--pad-ms <int>] <wav1> [wav2 ...]
+      wakedive-cli bench --model <manifest.json> [--seconds <int>] [--chunk-frames <1..16000>] [--frontend-only]
       wakedive-cli devices
-      wakedive-cli bench-mic --model <manifest.json> [--dylib <path>] [--seconds <int>] [--buffer <frames>] [--no-gate]
+      wakedive-cli bench-mic --model <manifest.json> [--seconds <int>] [--buffer <frames>] [--no-gate]
       wakedive-cli trigger-status
       wakedive-cli inspect-skydive
       wakedive-cli probe-peers
@@ -92,8 +92,6 @@ func positionalArgs(skipFlags: Set<String>, boolFlags: Set<String>) -> [String] 
 do {
     let modelURL: URL? = flagValue("--model").map { URL(fileURLWithPath: $0) }
         ?? MicroWakeWordEngine.resolveDefaultManifestURL()
-    let dylibURL: URL? = flagValue("--dylib").map { URL(fileURLWithPath: $0) }
-        ?? MicroWakeWordEngine.resolveDefaultDylibURL()
 
     switch cmd {
     case "devices":
@@ -259,15 +257,15 @@ do {
         let cutoff = flagValue("--cutoff").flatMap(Float.init)
         let padMs = flagValue("--pad-ms").flatMap(Int.init) ?? 600
         let useGate = hasFlag("--gate")
-        let files = positionalArgs(skipFlags: ["--model", "--dylib", "--cutoff", "--pad-ms"], boolFlags: ["--gate"])
+        let files = positionalArgs(skipFlags: ["--model", "--cutoff", "--pad-ms"], boolFlags: ["--gate"])
         guard !files.isEmpty else { usage(); exit(2) }
 
-        let engine = try MicroWakeWordEngine(manifestURL: modelURL, dylibURL: dylibURL, numThreads: 1)
+        let engine = try MicroWakeWordEngine(manifestURL: modelURL)
         let gate = EnergyGate()
         let pad = [Int16](repeating: 0, count: padMs * 16)
         let lead = [Int16](repeating: 0, count: 400 * 16)
         let effCutoff = cutoff ?? engine.defaultCutoff
-        print("Model: \(engine.manifest.wakeWord) (\(engine.modelURL.lastPathComponent)) backend=\(engine.backendName) stride=\(engine.info.stride) win=\(engine.slidingWindowSize) cutoff=\(effCutoff)")
+        print("Model: \(engine.manifest.wakeWord) (\(engine.modelURL.lastPathComponent)) backend=\(engine.backendName) stride=\(engine.stride) win=\(engine.slidingWindowSize) cutoff=\(effCutoff)")
 
         for path in files {
             engine.reset()
@@ -323,9 +321,13 @@ do {
             exit(1)
         }
         let seconds = flagValue("--seconds").flatMap(Int.init) ?? 300
-        let threads = flagValue("--threads").flatMap(Int32.init) ?? 1
+        let frames = flagValue("--chunk-frames").flatMap(Int.init) ?? 16000
+        guard (1...16000).contains(frames), (1...86400).contains(seconds) else {
+            fputs("Expected 1...16000 frames and 1...86400 seconds.\n", stderr)
+            exit(1)
+        }
         let frontendOnly = hasFlag("--frontend-only")
-        let engine = try MicroWakeWordEngine(manifestURL: modelURL, dylibURL: dylibURL, numThreads: threads)
+        let engine = try MicroWakeWordEngine(manifestURL: modelURL)
         // Generate 1 second of pseudo-random speech-level noise
         var oneSec = [Int16](repeating: 0, count: 16000)
         var state: UInt32 = 0x12345678
@@ -337,18 +339,22 @@ do {
         for _ in 0..<5 {
             oneSec.withUnsafeBufferPointer { _ = engine.process(samples: $0) }
         }
-        let t0 = CFAbsoluteTimeGetCurrent()
+        // Use a doubled period so callbacks that straddle the second
+        // boundary receive contiguous, identical PCM without a timed copy.
+        let period = oneSec + oneSec
         var totalInf = 0
-        for _ in 0..<seconds {
-            oneSec.withUnsafeBufferPointer { buf in
-                let res = engine.process(samples: buf, runInference: !frontendOnly)
-                totalInf += res.inferencesRun
+        let start = DispatchTime.now().uptimeNanoseconds
+        period.withUnsafeBufferPointer { buf in
+            let end = seconds * 16000
+            for pos in stride(from: 0, to: end, by: frames) {
+                let chunk = UnsafeBufferPointer(start: buf.baseAddress! + pos % 16000, count: min(frames, end - pos))
+                totalInf += engine.process(samples: chunk, runInference: !frontendOnly).inferencesRun
             }
         }
-        let dt = CFAbsoluteTimeGetCurrent() - t0
+        let dt = Double(DispatchTime.now().uptimeNanoseconds - start) * 1e-9
         let rtf = dt / Double(seconds)
         let mode = frontendOnly ? "frontend-only" : engine.backendName
-        print(String(format: "Processed %ds audio (%d inferences) in %.4fs | RTF=%.6f (%.3f%% of 1 core) | backend=%@ | threads=%d", seconds, totalInf, dt, rtf, rtf * 100.0, mode, threads))
+        print(String(format: "Processed %ds audio (%d inferences) in %.6fs | RTF=%.8f | backend=%@ | frames=%d", seconds, totalInf, dt, rtf, mode, frames))
 
     case "bench-mic":
         guard let modelURL else {
@@ -358,7 +364,7 @@ do {
         let seconds = flagValue("--seconds").flatMap(Double.init) ?? 15.0
         let bufFrames = flagValue("--buffer").flatMap(UInt32.init) ?? 4096
         let useGate = !hasFlag("--no-gate")
-        let engine = try MicroWakeWordEngine(manifestURL: modelURL, dylibURL: dylibURL, numThreads: 1)
+        let engine = try MicroWakeWordEngine(manifestURL: modelURL)
         let gate = EnergyGate()
         let capture = AudioCapture()
         var totalInferences = 0

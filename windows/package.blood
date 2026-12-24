@@ -1,0 +1,32 @@
+Package {
+    name: "wakedive"
+    version: "0.5.0"
+    deps: [Dep { name: "wake", allow_ffi: true }]
+    entry: "wakedive.main"
+    ffi: Ffi {
+        symbols: [
+            "GlobalAlloc", "GlobalFree", "CreateEventW", "WaitForSingleObject", "CloseHandle",
+            "OpenInputDesktop", "CloseDesktop", "GetUserObjectInformationW", "waveInOpen",
+            "waveInPrepareHeader", "waveInAddBuffer", "waveInStart", "waveInReset",
+            "waveInUnprepareHeader", "waveInClose", "CoInitializeEx", "CoUninitialize",
+            "CoCreateInstance", "PropVariantClear", "@indirect",
+            "FindWindowExW", "GetWindowThreadProcessId", "IsWindowVisible",
+            "OpenProcess", "GetPackageFamilyName", "QueryFullProcessImageNameW", "IsUserAnAdmin", "ShellExecuteW", "GetForegroundWindow", "SetForegroundWindow", "GetAsyncKeyState", "SendInput", "Sleep",
+            "GetModuleHandleW", "RegisterClassExW", "InitCommonControlsEx", "LoadCursorW",
+            "CreateWindowExW", "DestroyWindow", "ShowWindow", "GetDlgItem",
+            "EnableWindow", "SetWindowTextW", "SendMessageW", "PostMessageW",
+            "DefWindowProcW", "PeekMessageW", "IsDialogMessageW", "TranslateMessage",
+            "DispatchMessageW", "MsgWaitForMultipleObjectsEx", "GetTickCount64", "Shell_NotifyIconW",
+            "RegisterWindowMessageW", "CreateIcon", "DestroyIcon", "CreateFontW",
+            "DeleteObject", "CreatePopupMenu", "AppendMenuW", "GetCursorPos",
+            "TrackPopupMenu", "DestroyMenu", "MessageBoxW", "AdjustWindowRectEx",
+            "GetSystemMetrics", "waveInGetNumDevs", "waveInGetDevCapsW", "RegGetValueW",
+            "RegSetKeyValueW", "RegDeleteKeyValueW", "ChangeWindowMessageFilterEx", "wake_window", "GetCurrentProcessId",
+            "LoadLibraryExW", "GetProcAddress", "FreeLibrary", "CryptProtectData", "CryptUnprotectData", "LocalFree",
+            "GetLastInputInfo", "WSAStartup", "WSACleanup", "socket", "closesocket", "bind", "getsockname", "setsockopt", "WSAAsyncSelect", "sendto", "recvfrom", "CoCreateGuid",
+            "GetStockObject", "SetDCBrushColor", "SelectObject", "RoundRect", "SetTextColor", "SetBkColor",
+            "GetDlgCtrlID", "GetWindowTextW", "DrawTextW", "SetBkMode", "DrawFocusRect"
+        ]
+        windows: Link { libs: ["winmm", "user32", "ole32", "shell32", "comctl32", "gdi32", "advapi32", "crypt32", "ws2_32"] }
+    }
+}

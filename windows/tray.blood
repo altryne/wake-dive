@@ -1,0 +1,510 @@
+namespace wakedive
+
+priv struct Panel {
+    h: u64
+    idle: u64
+    active: u64
+    status: str
+    enabled: bool
+    connecting: bool
+    next_check: u64
+    last_buffer: u64
+    cap: Capture
+    voice: Voice
+    training: bool = false
+    clip: Vec<i16> = []
+}
+
+priv fn empty_capture() -> Capture {
+    Capture { mic: 0, event: 0, block: 0, prepared: 0, head: 0 }
+}
+
+priv fn show_panel(h: u64) needs { Win, UI } {
+    let _ = UI.show(h, 9)
+    let _ = Win.focus(h)
+}
+
+priv fn display(mut a: Panel, status: str) needs { UI } {
+    a.status = status.clone()
+    caption(a.h, 202, status)
+    let on = a.enabled || a.connecting
+    caption(a.h, 101, if a.connecting { "Cancel" } else if on { "Pause listening" } else { "Start listening" })
+    for id in [103i32, 104, 111, 102, 113, 114, 115, 116, 117, 118] {
+        let _ = UI.enable(UI.child(a.h, id), if on { 0 } else { 1 })
+    }
+    let icon = if a.cap.mic != 0 || a.connecting { a.active } else { a.idle }
+    let _ = tray_icon(a.h, icon, 1, status)
+}
+
+priv fn release_input(mut a: Panel, mut audio: Vec<u8>, mut engine: wake.Engine) -> bool needs { UI, Win, std.Unsafe } {
+    forget(mut a.clip)
+    let ok = stop(a.cap)
+    a.cap = empty_capture()
+    std.mem.volatile_zero(mut audio)
+    wake.reset(mut engine, false)
+    let _ = send(a.h, 203, 0x402, 0, 0)
+    ok
+}
+
+priv fn level(pcm: [u8]) -> u64 {
+    let peak: i32 = 0
+    for i in 0..pcm.len() / 2 {
+        let value = wake.half(pcm, 2 * i).to_i16().to_i32().abs()
+        peak = std.num.max(peak, value)
+    }
+    std.num.min(100, peak.to_u64() * 100 / 12000)
+}
+
+priv fn start_action(mut a: Panel, mode: u64) needs { UI, Win, std.Unsafe } {
+    a.next_check = Win.ticks() + 2200
+    if mode == 0 {
+        a.connecting = true
+        a.voice = new_voice()
+        display(mut a, "Starting Skydive voice…")
+    } else if mode == 1 {
+        if skydive(true) { display(mut a, "Skydive opened.") }
+        else { display(mut a, "Could not open Skydive.") }
+    } else {
+        display(mut a, "Detected “Hey Skydive” locally.")
+    }
+}
+
+priv fn control_action(h: u64, id: u64, notification: u64, mut p: Preferences, exe: str) needs { UI } {
+    if id == 111 { refresh_inputs(h, p) }
+    if id == 108 {
+        if !login(exe, send(h, 108, 0xf0, 0, 0) == 1) {
+            let _ = send(h, 108, 0xf1, if launches_at_login() { 1 } else { 0 }, 0)
+            alert(h, "Could not change the Windows sign-in setting.")
+        }
+        return
+    }
+    if id == 103 && notification == 1 {
+        let index = send(h, 103, 0x147, 0, 0)
+        if index == 0 { p.input = "" }
+        else if index > 0 {
+            let name = input_name(index.to_u64() - 1)
+            if name.is_empty() {
+                refresh_inputs(h, p)
+                return
+            }
+            p.input = name
+        }
+    } else if id == 104 && notification == 1 {
+        let index = send(h, 104, 0x147, 0, 0)
+        if index < 0 || index > 2 { return }
+        p.mode = index.to_u64()
+    } else if id == 105 || id == 106 {
+        if id == 106 { let _ = send(h, 105, 0x405, 1, 96) }
+        p.cutoff = send(h, 105, 0x400, 0, 0).to_u64()
+        caption(h, 208, "0.${p.cutoff}")
+    } else if id == 113 {
+        p.match_voice = send(h, 113, 0xf0, 0, 0) == 1
+    } else if id == 116 {
+        p.sensitivity = send(h, 116, 0x400, 0, 0).to_u64()
+        caption(h, 219, "0.${p.sensitivity}")
+    } else if id == 117 {
+        p.coordinate = send(h, 117, 0xf0, 0, 0) == 1
+    } else if id == 118 && notification == 1 {
+        let options: [u64; 4] = [5, 15, 30, 60]
+        let index = send(h, 118, 0x147, 0, 0)
+        if index < 0 || index > 3 { return }
+        p.minutes = options[index.to_u64()]
+    } else if id == 107 {
+        p.repeat = send(h, 107, 0xf0, 0, 0) == 1
+    } else { return }
+    if !save_preferences(p) { alert(h, "Could not save your Wake Dive preferences.") }
+}
+
+// Exercise the native controls and the window callback without opening an
+// audio device, changing saved settings or requesting elevation.
+priv fn ui_check(h: u64, p: Preferences) -> u8 needs { UI, Win } {
+    for n in 101..119 { if n != 110 && UI.child(h, n.to_i32()) == 0 { return n.to_u8() } }
+    if UI.child(h, 203) == 0 { return 11 }
+    for id in [103i32, 104, 118] {
+        if send(h, id, 0x0e, 0, 0) <= 0 { return 20 }
+    }
+    if send(h, 104, 0x146, 0, 0) != 3 || send(h, 104, 0x147, 0, 0) != p.mode.to_i64() { return 12 }
+    if send(h, 103, 0x146, 0, 0) < 1 { return 13 }
+    if send(h, 116, 0x400, 0, 0) != p.sensitivity.to_i64() { return 18 }
+    if send(h, 105, 0x400, 0, 0) != p.cutoff.to_i64() { return 14 }
+    let _ = send(h, 105, 0x405, 1, 51)
+    if send(h, 105, 0x400, 0, 0) != 51 { return 15 }
+    let _ = UI.message(h, 0x10, 0, 0)
+    if Win.visible(h) != 0 || UI.child(h, 106) == 0 { return 17 }
+    let _ = send(h, 106, 0xf5, 0, 0)
+    let _ = UI.message(h, TRAY, 1, 0x202)
+    let _ = UI.message(h, TRAY, 1, 0x205)
+    let msg: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    let seen: u32 = 0
+    while UI.peek(mut msg, h, ACTION, ACTION, 1) != 0 {
+        if msg[2] == 106 { seen |= 1 }
+        if msg[2] == 120 && msg[3] == 0x202 { seen |= 2 }
+        if msg[2] == 120 && msg[3] == 0x205 { seen |= 4 }
+    }
+    if seen == 7 { return 0 }
+    16
+}
+
+priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { std.Unsafe, Win, UI, std.sys.Stdio, std.sys.Fs } {
+    let approved = command == "tray-wake" || command == "tray-listen"
+    if approved && Win.admin() == 0 { return 3 }
+    if command != "ui-check" {
+        let other = Win.find(0, 0, wide(CLASS_NAME), 0)
+        if approved {
+            for _ in 0..50 {
+                if other == 0 { break }
+                Win.sleep(50)
+                other = Win.find(0, 0, wide(CLASS_NAME), 0)
+            }
+        }
+        if other != 0 {
+            let _ = UI.post(other, REVEAL, 0, 0)
+            return 0
+        }
+    }
+    let idle = wave_icon(false)
+    let active = wave_icon(true)
+    let normal = typeface(15, 400)
+    let bold = typeface(15, 600)
+    let title = typeface(26, 600)
+    defer {
+        let _ = UI.drop_icon(idle)
+        let _ = UI.drop_icon(active)
+        let _ = UI.delete(normal)
+        let _ = UI.delete(bold)
+        let _ = UI.delete(title)
+    }
+    let h = window(idle)
+    if h == 0 {
+        if command != "ui-check" { alert(0, "Could not create the Wake Dive window.") }
+        return 5
+    }
+    defer { let _ = UI.destroy(h) }
+    let p = preferences()
+    settings_panel(h, p, normal, bold, title)
+    if !tray_icon(h, idle, 0, "Paused") {
+        if command != "ui-check" { alert(h, "Could not add Wake Dive to the notification area.") }
+        return 6
+    }
+    defer { let _ = tray_icon(h, idle, 2, "") }
+    if command == "ui-check" {
+        if !lan_check(h) { return 19 }
+        return ui_check(h, p)
+    }
+    let v = profile()
+    show_profile(h, v)
+    let lan = new_lan()
+    defer { disconnect(mut lan) }
+    if p.coordinate { configure_lan(mut lan, h, mut p) }
+    let a = Panel { h: h, idle: idle, active: active, status: "", enabled: false, connecting: false,
+        next_check: 0, last_buffer: 0, cap: empty_capture(), voice: new_voice() }
+    display(mut a, "Paused  ·  Microphone off")
+    let testing = command == "test-local"
+    let deadline = Win.ticks() + 45000
+    let peak: u64 = 0
+    let score: f32 = 0.0
+    let buffers: u64 = 0
+    if testing {
+        // Only change the displayed action. Leave the saved mode and rearm
+        // setting alone. The local test consumes the hit before any LAN or voice action.
+        let _ = send(h, 104, 0x14e, 2, 0)
+        a.enabled = true
+        display(mut a, "Local test  ·  Opening microphone")
+    }
+    if command != "tray" { show_panel(h) }
+    if approved {
+        if command == "tray-wake" { start_action(mut a, 0) }
+        else if p.mode == 0 && (!p.match_voice || v.count >= 3) { a.enabled = true }
+        else { display(mut a, "Train your voice before starting.") }
+    }
+    let audio: Vec<u8> = []
+    for _ in 0..AUDIO { audio.push(0) }
+    let _ = UI.filter(h, UI.taskbar(wide("TaskbarCreated")), 1, 0)
+    let msg: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    let quit = false
+    while !quit {
+        while UI.peek(mut msg, 0, 0, 0, 1) != 0 {
+            let m = msg[1].to_u32()
+            if m == 0x12 {
+                quit = true
+                break
+            }
+            if m == 0x8040 && msg[0] == h && msg[2] == lan.sock && lan.sock != NO_SOCKET {
+                let _ = receive(mut lan, false)
+                continue
+            }
+            if m != ACTION || msg[0] != h {
+                if UI.dialog(h, mut msg) == 0 {
+                    let _ = UI.translate(msg)
+                    let _ = UI.dispatch(msg)
+                }
+                continue
+            }
+            let id = msg[2]
+            if id == 121 {
+                let _ = tray_icon(h, if a.cap.mic != 0 { active } else { idle }, 0, a.status)
+                continue
+            }
+            if id == 120 {
+                if msg[3] == 0x205 { id = tray_menu(h, a.enabled || a.connecting) }
+                else if msg[3] == 0x202 { id = 110 }
+                else { continue }
+            }
+            if id == 109 {
+                quit = true
+                break
+            }
+            if id == 110 { show_panel(h) }
+            else if id == 112 || id == 2 { let _ = UI.show(h, 0) }
+            else if id == 114 && !a.enabled && !a.connecting {
+                a.training = true
+                a.enabled = true
+                a.next_check = 0
+            } else if id == 115 && !a.enabled && !a.connecting {
+                if UI.box(h, wide("Delete your local voice profile? Automatic voice wakes will require new training."), wide("Wake Dive"), 0x124) == 6 {
+                    let result = UI.remove(USER, wide(PREFS), wide("CAMPlusV1"))
+                    if result == 0 || result == 2 {
+                        v = empty_print()
+                        show_profile(h, v)
+                        p.match_voice = true
+                        let _ = send(h, 113, 0xf1, 1, 0)
+                        let _ = save_preferences(p)
+                        display(mut a, "Profile deleted. Microphone off.")
+                    } else { alert(h, "Could not delete the saved voice profile.") }
+                }
+            } else if id == 101 && (a.enabled || a.connecting) {
+                resolve(mut lan, false)
+                a.training = false
+                a.enabled = false
+                a.connecting = false
+                if !release_input(mut a, mut audio, mut engine) { return 2 }
+                display(mut a, "Paused  ·  Microphone off")
+            } else if (id == 101 || id == 102) && !a.connecting {
+                let manual = id == 102
+                if !manual && p.mode != 2 && p.match_voice && v.count < 3 {
+                    display(mut a, "Train your voice first. Three samples required.")
+                    show_panel(h)
+                    continue
+                }
+                if manual && (a.training || lan.armed) { continue }
+                a.training = false
+                if !release_input(mut a, mut audio, mut engine) { return 2 }
+                a.enabled = false
+                if (manual || p.mode == 0) && Win.admin() == 0 {
+                    if !manual && !save_preferences(p) {
+                        display(mut a, "Could not save settings. Listening is off.")
+                    } else if request_voice_listener(exe, manual) {
+                        quit = true
+                        break
+                    } else { display(mut a, "Approval canceled  ·  Microphone off") }
+                } else if manual { start_action(mut a, 0) }
+                else {
+                    a.enabled = true
+                    a.next_check = 0
+                }
+            } else {
+                if (a.enabled || a.connecting) && id >= 113 && id <= 118 { continue }
+                if id == 113 && send(h, 113, 0xf0, 0, 0) == 0 {
+                    if UI.box(h, wide("Anyone nearby could start Skydive and screen sharing by voice. Turn Voice Match off?"), wide("Wake Dive"), 0x134) != 6 {
+                        let _ = send(h, 113, 0xf1, 1, 0)
+                        continue
+                    }
+                }
+                control_action(h, id, msg[3], mut p, exe)
+                if id == 117 { configure_lan(mut lan, h, mut p) }
+            }
+        }
+        if quit { break }
+        let now = Win.ticks()
+        if testing && (!a.enabled || now >= deadline) {
+            testing = false
+            let _ = send(h, 104, 0x14e, p.mode, 0)
+            if a.enabled {
+                a.enabled = false
+                if !release_input(mut a, mut audio, mut engine) { return 2 }
+                display(mut a, if buffers == 0 { "Test ended  ·  No microphone input" }
+                    else if peak == 0 { "Test ended  ·  Check microphone mute" }
+                    else { "Test ended  ·  No wake phrase detected" })
+            }
+            std.sys.Stdio.eprintln("Local test ended. Buffers=$buffers peak=$peak score=$score")
+        }
+        if lan.armed {
+            let age = now - lan.began
+            if !lan.retried && age >= 80 {
+                lan.retried = true
+                announce(mut lan, "probe", [], false)
+            }
+            if age >= 250 {
+                let action = election(lan, now, p.minutes.to_f64() * 60.0)
+                if action == 1 || action == 3 || !interactive() {
+                    resolve(mut lan, false)
+                    a.next_check = now + 2500
+                    display(mut a, "Yielded to another device.")
+                } else if action == 0 || age >= 900 {
+                    resolve(mut lan, true)
+                    a.enabled = p.repeat
+                    start_action(mut a, p.mode)
+                }
+            }
+        } else if a.connecting {
+            if advance_voice(mut a.voice, now) is .Some(result) {
+                a.connecting = false
+                a.next_check = now + 2500
+                if result != 0 { a.enabled = false }
+                display(mut a, voice_result(result))
+                if result != 0 { show_panel(h) }
+            }
+        } else if a.enabled && now >= a.next_check {
+            a.next_check = now + 1000
+            if !interactive() || mic_state(0, false) != 0 {
+                if !release_input(mut a, mut audio, mut engine) { return 2 }
+                display(mut a, "Waiting for an unlocked PC and free mic")
+            } else if a.cap.mic == 0 {
+                let .Some(device) = input_id(p.input) else {
+                    a.enabled = false
+                    a.training = false
+                    display(mut a, "Microphone missing. Refresh inputs.")
+                    continue
+                }
+                if !start(mut a.cap, device) {
+                    if !release_input(mut a, mut audio, mut engine) { return 2 }
+                    a.enabled = false
+                    a.training = false
+                    display(mut a, "Cannot start mic. Check Windows access.")
+                } else {
+                    a.last_buffer = now
+                    if testing { display(mut a, "Local test  ·  Say “Hey Skydive”") }
+                    else if a.training { display(mut a, "Say Hey Skydive once, then pause.") }
+                    else { display(mut a, "Listening for “Hey Skydive”") }
+                }
+            }
+        }
+        if a.cap.mic != 0 {
+            let header = a.cap.block + a.cap.head * STRIDE
+            let done = (std.ffi.Ptr.from_raw<u32>(header + 24).read() & 1) != 0
+            if !interactive() || now > a.last_buffer + 2500 {
+                if !release_input(mut a, mut audio, mut engine) { return 2 }
+                display(mut a, "Waiting for desktop and microphone")
+                continue
+            }
+            if done {
+                if !read_audio(mut a.cap, mut audio) {
+                    if !release_input(mut a, mut audio, mut engine) { return 2 }
+                    a.enabled = false
+                    a.training = false
+                    display(mut a, "Input stopped. Check your microphone.")
+                    continue
+                }
+                a.last_buffer = now
+                let strength = level(audio)
+                if Win.visible(h) != 0 { let _ = send(h, 203, 0x402, strength, 0) }
+                remember(mut a.clip, audio)
+                let result = wake.process(mut engine, audio, p.cutoff.to_f32() / 100.0, true)
+                if testing {
+                    buffers += 1
+                    peak = std.num.max(peak, strength)
+                    score = std.num.max(score, result.highest)
+                    if buffers == 1 || buffers % 125 == 0 {
+                        std.sys.Stdio.eprintln("Local test. Buffers=$buffers peak=$peak score=$score")
+                    }
+                    if result.triggered {
+                        let check = p.match_voice && v.count >= 3
+                        let clip = trim_voice(a.clip)
+                        if !release_input(mut a, mut audio, mut engine) { return 2 }
+                        let ok = !check || verified(v, embedding(exe, clip), p.sensitivity)
+                        std.mem.volatile_zero_slice(mut clip)
+                        a.enabled = false
+                        testing = false
+                        let _ = send(h, 104, 0x14e, p.mode, 0)
+                        display(mut a, if !ok { "Phrase heard  ·  Voice did not match" }
+                            else if check { "Phrase heard  ·  Voice matched" }
+                            else { "Detected “Hey Skydive” locally." })
+                        std.sys.Stdio.eprintln("Detected. Voice checked=$check accepted=$ok peak=$peak score=$score")
+                    }
+                    continue
+                }
+                if result.triggered {
+                    let clip = trim_voice(a.clip)
+                    let peak = wake.peer_db(a.clip)
+                    if !release_input(mut a, mut audio, mut engine) { return 2 }
+                    let coordinate = !a.training && p.mode != 2 && lan.sock != NO_SOCKET
+                    if coordinate {
+                        lan.idle = idle_seconds()
+                        lan.peak = peak
+                        lan.armed = true
+                        lan.began = Win.ticks()
+                        lan.retried = false
+                        announce(mut lan, "armed", [], false)
+                        announce(mut lan, "probe", [], false)
+                    }
+                    let check = p.match_voice && (p.mode != 2 || v.count >= 3)
+                    let sample = if a.training || check { embedding(exe, clip) } else { [] }
+                    std.mem.volatile_zero_slice(mut clip)
+                    if a.training {
+                        a.enabled = false
+                        a.training = false
+                        if sample.is_empty() {
+                            display(mut a, "No usable voice. Check the model and try again.")
+                        } else if add_sample(mut v, sample) {
+                            p.match_voice = true
+                            let _ = send(h, 113, 0xf1, 1, 0)
+                            if !save_preferences(p) { alert(h, "Could not save Voice Match settings.") }
+                            show_profile(h, v)
+                            display(mut a, if v.count < 3 { "Saved. Click Train again and repeat the phrase." } else { "Voice Match ready. Microphone off." })
+                        } else { display(mut a, "Different voice or profile could not be saved.") }
+                    } else if check && !verified(v, sample, p.sensitivity) {
+                        resolve(mut lan, false)
+                        a.next_check = Win.ticks() + 2200
+                        if sample.is_empty() {
+                            a.enabled = false
+                            display(mut a, "Voice unavailable. Wake blocked.")
+                        } else { display(mut a, "Voice did not match. Wake blocked.") }
+                    } else if coordinate {
+                        display(mut a, "Checking other devices...")
+                    } else {
+                        a.enabled = p.repeat
+                        start_action(mut a, p.mode)
+                    }
+                }
+                continue
+            }
+        }
+        let handles: [u64; 1] = [a.cap.event]
+        let timeout: u32 = if a.connecting || lan.armed { 40 } else if a.enabled { 200 } else { 0xffffffff }
+        let _ = UI.wait(if a.cap.event == 0 { 0 } else { 1 }, handles, timeout, 0x4ff, 4)
+    }
+    resolve(mut lan, false)
+    if !release_input(mut a, mut audio, mut engine) { return 2 }
+    0
+}
+
+test "meter and threshold reflect the selected sensitivity" {
+    assert level([0, 0, 0, 128]) == 100
+    assert level([0, 0]) == 0
+}
+
+priv fn show_profile(h: u64, v: Voiceprint) needs { UI } {
+    if v.count < 3 {
+        caption(h, 215, "${v.count} of 3 samples saved on this PC")
+        caption(h, 114, if v.count == 0 { "Train my voice" } else { "Train again" })
+    } else {
+        caption(h, 215, "Ready with ${v.count} local samples")
+        caption(h, 114, "Add a sample")
+    }
+}
+
+priv fn configure_lan(mut lan: Lan, h: u64, mut p: Preferences) needs { UI, Win } {
+    if !p.coordinate { disconnect(mut lan) }
+    else if !connect_lan(mut lan, h, false) {
+        p.coordinate = false
+        let _ = save_preferences(p)
+        let _ = send(h, 117, 0xf1, 0, 0)
+        alert(h, "Could not bind the local Wake Dive UDP port.")
+    }
+}
+
+priv fn resolve(mut lan: Lan, claim: bool) needs { Win, std.Unsafe } {
+    if !lan.armed { return }
+    lan.armed = false
+    announce(mut lan, if claim { "claim" } else { "cancel" }, [], false)
+}

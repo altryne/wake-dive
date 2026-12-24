@@ -1,0 +1,4 @@
+module BloodWake [system] {
+    header "../../build/wake.h"
+    export *
+}

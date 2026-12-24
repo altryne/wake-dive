@@ -1,0 +1,64 @@
+namespace wake
+
+// The host allocates one zero-initialized, exclusively owned state. Blood
+// borrows it synchronously. No worker thread, shared globals or retained pointers.
+@export("wd_init")
+pub fn wd_init(mut state: Engine, model: [u8]) -> i32 {
+    let .Some(e) = engine(model) else { return 0 }
+    state = e
+    1
+}
+
+extern service Spectrum {
+    @indirect fn compute(fp: u64, context: u64, @ptr input: [i32], shift: i32, @ptr mut power: [i64])
+}
+
+@export("wd_process")
+pub fn wd_process(mut state: Engine, pcm: [u8], cutoff: f32, flags: u32, fft: u64, context: u64, mut io: [f32]) -> i32 {
+    if io.len() != 5 { return 0 }
+    if (flags & 6) != 0 { reset(mut state, (flags & 4) == 0) }
+    let result = if fft == 0 {
+        process(mut state, pcm, cutoff, (flags & 1) != 0)
+    } else {
+        provide { std.Unsafe } { provide { Spectrum } {
+            process_with_fft(mut state, pcm, cutoff, (flags & 1) != 0) { mut f: Frontend, shift: i64 =>
+                Spectrum.compute(fft, context, f.samples, shift.to_i32(), mut f.power)
+            }
+        } }
+    }
+    io[0] = result.highest
+    io[1] = result.mean
+    io[2] = result.raw
+    io[3] = result.count.to_f32()
+    io[4] = if result.triggered { 1.0 } else { 0.0 }
+    1
+}
+
+test "arbitrary callback boundaries preserve scores and inference counts" {
+    provide { std.sys.Host } {
+        let model = std.sys.Fs.read("Models/hey_skydive.tflite")?
+        let .Some(one) = engine(model) else { assert false
+            return
+        }
+        let .Some(split) = engine(model) else { assert false
+            return
+        }
+        let bytes: Vec<u8> = []
+        for i in 0..32000 { bytes.push((i * 37 + i * i).to_u8()) }
+        let all = process(mut one, bytes, 0.96, true)
+        let count: u64 = 0
+        let peak: f32 = 0.0
+        let pos: u64 = 0
+        while pos < bytes.len() {
+            let end = std.num.min(bytes.len(), pos + 1462)
+            let part = process(mut split, bytes[pos..end], 0.96, true)
+            count += part.count
+            peak = std.num.max(peak, part.highest)
+            pos = end
+        }
+        assert count == 32 && count == all.count && peak == all.highest
+        reset(mut split, false)
+        let again = process(mut split, bytes, 0.96, true)
+        assert again.highest == peak && again.count == count
+    }
+}

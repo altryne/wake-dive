@@ -1,7 +1,6 @@
 import Accelerate
 import AVFoundation
 import AudioToolbox
-import CMicroFrontend
 import CoreAudio
 import Foundation
 
@@ -52,7 +51,7 @@ public enum AudioCaptureError: Error, LocalizedError {
 /// Real-time AUHAL callback context (no Swift allocations, ARC, or locks on audio thread).
 private final class RenderContext {
     let unit: AudioComponentInstance
-    let ring: OpaquePointer
+    let ring: AudioRing
     let source: DispatchSourceUserDataAdd
     let floatBuf: UnsafeMutablePointer<Float>
     let int16Buf: UnsafeMutablePointer<Int16>
@@ -62,7 +61,7 @@ private final class RenderContext {
     var lastFrameCount: UInt32 = 0
     var droppedSamples: UInt64 = 0
 
-    init(unit: AudioComponentInstance, ring: OpaquePointer, source: DispatchSourceUserDataAdd, maxFrames: UInt32, channels: UInt32) {
+    init(unit: AudioComponentInstance, ring: AudioRing, source: DispatchSourceUserDataAdd, maxFrames: UInt32, channels: UInt32) {
         self.unit = unit
         self.ring = ring
         self.source = source
@@ -120,7 +119,7 @@ private func auhalInputCallback(
         }
     }
 
-    let written = wd_ring_write(ctx.ring, dst, inNumberFrames)
+    let written = ctx.ring.write(dst, inNumberFrames)
     if written < inNumberFrames {
         ctx.droppedSamples &+= UInt64(inNumberFrames - written)
     }
@@ -147,7 +146,7 @@ public final class AudioCapture {
     public let processingQueue = DispatchQueue(label: "com.altryne.wakedive.audio-process", qos: .utility)
 
     private var unit: AudioComponentInstance?
-    private var ring: OpaquePointer?
+    private var ring: AudioRing?
     private var source: DispatchSourceUserDataAdd?
     private var renderContext: RenderContext?
     private var activeDeviceID: AudioDeviceID = 0
@@ -326,9 +325,7 @@ public final class AudioCapture {
                 self.configureConverterLocked(sampleRate: nativeRate)
             }
 
-            guard let rb = wd_ring_create(65536) else {
-                throw AudioCaptureError.coreAudio("wd_ring_create", -1)
-            }
+            let rb = AudioRing(65536)
             let src = DispatchSource.makeUserDataAddSource(queue: processingQueue)
             src.setEventHandler { [weak self] in
                 self?.drainRingBuffer()
@@ -341,13 +338,11 @@ public final class AudioCapture {
             )
             st = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0, &cb, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
             guard st == noErr else {
-                wd_ring_destroy(rb)
                 throw AudioCaptureError.coreAudio("SetInputCallback", st)
             }
 
             st = AudioUnitInitialize(unit)
             guard st == noErr else {
-                wd_ring_destroy(rb)
                 throw AudioCaptureError.coreAudio("AudioUnitInitialize", st)
             }
 
@@ -391,10 +386,7 @@ public final class AudioCapture {
         }
         // Drain any in-flight event handler on processingQueue before releasing ring/context
         processingQueue.sync {
-            if let ring {
-                wd_ring_destroy(ring)
-                self.ring = nil
-            }
+            self.ring = nil
             self.converter = nil
             self.convInBuf = nil
             self.convOutBuf = nil
@@ -428,7 +420,7 @@ public final class AudioCapture {
         guard let ring else { return }
         while true {
             let n = Int(rawDrainBuf.withUnsafeMutableBufferPointer { buf in
-                wd_ring_read(ring, buf.baseAddress, UInt32(buf.count))
+                ring.read(buf.baseAddress, UInt32(buf.count))
             })
             if n == 0 { break }
 
