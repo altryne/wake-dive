@@ -1,0 +1,80 @@
+namespace wake
+
+priv fn rms(samples: [i16]) -> f64 {
+    if samples.is_empty() { return 0.0 }
+    let sum: f64 = 0.0
+    for sample in samples {
+        let x = sample.to_f64()
+        sum += x * x
+    }
+    (sum / samples.len().to_f64()).sqrt() / 32768.0
+}
+
+// Compare the same 100 ms RMS windows over the last 1.2 s on both OSes.
+pub fn peer_db(samples: [i16]) -> f32 {
+    let start = std.num.max(samples.len(), 19200) - 19200
+    let best: f64 = 0.0
+    while start < samples.len() {
+        let end = std.num.min(samples.len(), start + 1600)
+        best = std.num.max(best, rms(samples[start..end]))
+        start = end
+    }
+    std.num.max(-90.0f64, 20.0 * std.num.max(best, 0.000001).log10()).to_f32()
+}
+
+@export("wd_peer_db")
+pub fn ffi_peer_db(samples: [i16]) -> f32 { peer_db(samples) }
+
+// Use the same 20 ms voice-activity frames and 60 ms padding for enrollment
+// and verification. Return half-open sample offsets plus levels in dBFS/linear.
+pub fn voice_bounds(samples: [i16], mut bounds: [u64], mut levels: [f32]) {
+    if bounds.len() < 2 || levels.len() < 2 { return }
+    bounds[0] = 0
+    bounds[1] = 0
+    levels[0] = -90.0
+    levels[1] = 0.0
+    if samples.len() < 1280 { return }
+    let frames: Vec<f32> = []
+    for i in 0..(samples.len() / 320) {
+        let value = rms(samples[i*320..i*320+320]).to_f32()
+        frames.push(value)
+        levels[1] = std.num.max(levels[1], value)
+    }
+    if levels[1] < 0.008 { return }
+    let cutoff = std.num.max(levels[1] * 0.14, 0.005)
+    let start = samples.len()
+    let end: u64 = 0
+    for i in 0..frames.len() {
+        if frames[i] >= cutoff {
+            start = std.num.min(start, std.num.max(i, 3) * 320 - 960)
+            end = std.num.min(samples.len(), i * 320 + 1280)
+        }
+    }
+    start = std.num.max(start, std.num.max(end, 32000) - 32000)
+    if end <= start { return }
+    bounds[0] = start
+    bounds[1] = end
+    levels[0] = (20.0 * std.num.max(0.000001f64, rms(samples[start..end])).log10()).to_f32()
+}
+
+@export("wd_trim")
+pub fn ffi_trim(samples: [i16], mut bounds: [u64], mut levels: [f32]) {
+    voice_bounds(samples, mut bounds, mut levels)
+}
+
+pub fn voice_cutoff(request: f32) -> f32 {
+    if request.is_finite() { std.num.clamp(request, 0.15, 0.75) } else { 0.34 }
+}
+
+@export("wd_voice_cutoff")
+pub fn ffi_voice_cutoff(request: f32) -> f32 { voice_cutoff(request) }
+
+test "voice bounds retain 60 ms of context on each side" {
+    let samples: Vec<i16> = []
+    for i in 0..16000 { samples.push(if i >= 3200 && i < 12800 { 3000 } else { 0 }) }
+    let bounds: [u64; 2] = [0, 0]
+    let levels: [f32; 2] = [0.0, 0.0]
+    voice_bounds(samples, mut bounds, mut levels)
+    assert bounds[0] == 2240 && bounds[1] == 13760
+    assert peer_db(samples) > -21.0 && peer_db(samples) < -20.0
+}

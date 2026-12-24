@@ -14,10 +14,10 @@ set -euo pipefail
 #
 # Usage:
 #   ./scripts/release.sh [version] [--publish]
-#   VERSION=0.1.0 NOTARY_PROFILE=wakedive-notary ./scripts/release.sh
+#   VERSION=0.5.0 NOTARY_PROFILE=wakedive-notary ./scripts/release.sh
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.5.0}"
 PUBLISH=0
 for arg in "$@"; do
   case "$arg" in
@@ -82,6 +82,7 @@ hdiutil create -volname "Wake Dive" -srcfolder "$STAGE" -ov -format UDZO "$FINAL
 codesign --force --timestamp "${KC_SIGN[@]}" --sign "$CODESIGN_ID" "$FINAL_DMG"
 xcrun notarytool submit "$FINAL_DMG" --keychain-profile "$NOTARY_PROFILE" --wait
 xcrun stapler staple "$FINAL_DMG"
+xcrun stapler validate "$FINAL_DMG"
 
 echo "=== Release artifacts ==="
 ls -lh "$FINAL_DMG" "$FINAL_ZIP"

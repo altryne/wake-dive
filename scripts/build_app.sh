@@ -4,18 +4,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="WakeDive"
 BUNDLE_ID="com.altryne.wakedive"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.5.0}"
 OUT_DIR="$ROOT/build"
 APP_DIR="$OUT_DIR/${APP_NAME}.app"
 CODESIGN_ID="${CODESIGN_ID:--}"
 CODESIGN_KEYCHAIN="${CODESIGN_KEYCHAIN:-}"
-BUNDLE_TFLITE="${BUNDLE_TFLITE:-0}"
-
 cd "$ROOT"
-
-if [ "$BUNDLE_TFLITE" = "1" ] && [ ! -s "$ROOT/Vendor/lib/libtensorflowlite_c.dylib" ]; then
-  "$ROOT/scripts/fetch_deps.sh"
-fi
 
 # On Command-Line-Tools-only macOS 27+ hosts (no Xcode), MacOSX27*.sdk declares SwiftUI.State
 # as an external macro whose SwiftUIMacros plugin isn't bundled with CLT. Fall back cleanly to
@@ -35,6 +29,7 @@ if [ -z "${SDKROOT:-}" ]; then
   fi
 fi
 
+bash scripts/build_blood.sh
 echo "Building release Swift binaries..."
 # Build each product separately — SwiftPM treats --product as single-valued!
 swift build -c release --product WakeDive
@@ -51,15 +46,28 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources/Models"
 
 cp "$BIN" "$APP_DIR/Contents/MacOS/$APP_NAME"
-if [ "$BUNDLE_TFLITE" = "1" ] && [ -s "$ROOT/Vendor/lib/libtensorflowlite_c.dylib" ]; then
-  cp "$ROOT/Vendor/lib/libtensorflowlite_c.dylib" "$APP_DIR/Contents/Frameworks/"
-  chmod 755 "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib"
-fi
+
+# Ship the notices in the signed bundle so they also travel with the DMG.
+NOTICES="$APP_DIR/Contents/Resources/Notices"
+mkdir -p "$NOTICES/Blood"
+cp LICENSE Models/MODEL_CARD.md Vendor/CMicroFrontend/LICENSE.pymicro-features windows/THIRD_PARTY.md "$NOTICES/"
+BLOOD_ROOT="${BLOOD_ROOT:-$(cd "$(dirname "$(command -v blood)")/.." && pwd -P)}"
+for notice in LICENSE UNICODE-LICENSE.txt THIRD-PARTY-NOTICES.md; do
+  if [ -f "$BLOOD_ROOT/$notice" ]; then
+    cp "$BLOOD_ROOT/$notice" "$NOTICES/Blood/"
+  elif [ -f "$BLOOD_ROOT/bin/$notice" ]; then
+    cp "$BLOOD_ROOT/bin/$notice" "$NOTICES/Blood/"
+  else
+    echo "Set BLOOD_ROOT to the Blood distribution containing $notice." >&2
+    exit 1
+  fi
+done
 
 if [ -f "$ROOT/Models/hey_skydive.json" ] && [ -f "$ROOT/Models/hey_skydive.tflite" ]; then
   cp "$ROOT/Models/hey_skydive.json" "$ROOT/Models/hey_skydive.tflite" "$APP_DIR/Contents/Resources/Models/"
 else
-  echo "WARNING: Models/hey_skydive.{json,tflite} not found; app will require selecting a custom model."
+  echo "Missing Hey Skydive model files." >&2
+  exit 1
 fi
 
 # Optionally bundle the Voice Match Core ML model if pre-fetched locally (default stays ~3.1 MB;
@@ -127,26 +135,20 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>Wake Dive optionally double-checks detected wake words using Apple's on-device speech recognition to eliminate false triggers. Audio never leaves your Mac.</string>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>Wake Dive checks for other Macs running Wake Dive on your local network so only one opens Skydive when multiple displays are awake.</string>
+  <string>Wake Dive checks for other devices running Wake Dive on your local network so only one opens Skydive when multiple displays are awake.</string>
 </dict>
 </plist>
 PLIST
 
-# Sign dylib (if bundled) first, then app bundle.
+# Sign the app bundle.
 # Pass CODESIGN_KEYCHAIN=~/Library/Keychains/login.keychain-db to target a specific keychain.
 KC_ARGS=()
 if [ -n "$CODESIGN_KEYCHAIN" ]; then
   KC_ARGS=(--keychain "$CODESIGN_KEYCHAIN")
 fi
 if [ "$CODESIGN_ID" = "-" ]; then
-  if [ -f "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib" ]; then
-    codesign --force --sign - "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib"
-  fi
   codesign --force --entitlements "$ROOT/scripts/WakeDive.entitlements" --sign - "$APP_DIR"
 else
-  if [ -f "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib" ]; then
-    codesign --force --options runtime --timestamp "${KC_ARGS[@]}" --sign "$CODESIGN_ID" "$APP_DIR/Contents/Frameworks/libtensorflowlite_c.dylib"
-  fi
   codesign --force --options runtime --timestamp "${KC_ARGS[@]}" --entitlements "$ROOT/scripts/WakeDive.entitlements" --sign "$CODESIGN_ID" "$APP_DIR"
 fi
 

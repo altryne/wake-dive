@@ -1,0 +1,256 @@
+namespace wake
+
+// Blood implementation of TensorFlow Lite Micro's 16 kHz audio frontend.
+// Copyright 2018 The TensorFlow Authors. Apache-2.0. See THIRD_PARTY.md.
+priv const LOG_CORRECTION: [i64; 129] = [
+    0, 224, 442, 654, 861, 1063, 1259, 1450, 1636, 1817, 1992, 2163,
+    2329, 2490, 2646, 2797, 2944, 3087, 3224, 3358, 3487, 3611, 3732, 3848,
+    3960, 4068, 4172, 4272, 4368, 4460, 4549, 4633, 4714, 4791, 4864, 4934,
+    5001, 5063, 5123, 5178, 5231, 5280, 5326, 5368, 5408, 5444, 5477, 5507,
+    5533, 5557, 5578, 5595, 5610, 5622, 5631, 5637, 5640, 5641, 5638, 5633,
+    5626, 5615, 5602, 5586, 5568, 5547, 5524, 5498, 5470, 5439, 5406, 5370,
+    5332, 5291, 5249, 5203, 5156, 5106, 5054, 5000, 4944, 4885, 4825, 4762,
+    4697, 4630, 4561, 4490, 4416, 4341, 4264, 4184, 4103, 4020, 3935, 3848,
+    3759, 3668, 3575, 3481, 3384, 3286, 3186, 3084, 2981, 2875, 2768, 2659,
+    2549, 2437, 2323, 2207, 2090, 1971, 1851, 1729, 1605, 1480, 1353, 1224,
+    1094, 963, 830, 695, 559, 421, 282, 142, 0
+]
+
+@repr(C)
+@derive(Copy)
+pub struct Bin {
+    weight: i64
+    inverse: i64
+}
+
+@repr(C)
+pub struct Frontend {
+    window: [i32; 480]
+    pcm: [i32; 480]
+    samples: [i32; 512]
+    twiddle: [Complex; 512]
+    scratch: [Complex; 256]
+    power: [i64; 256]
+    bins: [Bin; 236]
+    sums: [i64; 42]
+    noise: [i64; 40]
+    gains: [i64; 126]
+    log_quant: [i8; 4096]
+    pending: u64
+    row: u64
+}
+
+priv fn mel(hz: f32) -> f32 { 1127.0 * (hz / 700.0).log1p() }
+
+// The 41 fixed intervals of the 125 Hz to 7500 Hz filterbank.
+priv const ENDS: [u64; 41] = [1, 3, 4, 6, 8, 10, 12, 14, 17, 19, 22, 25, 28, 31, 34, 38, 42, 45, 50, 54, 59, 64, 69, 74, 80, 86, 93, 100, 107, 115, 123, 132, 141, 150, 161, 171, 183, 195, 208, 221, 236]
+
+@inline(always)
+@overflow(wrap)
+priv fn accumulate(mut f: Frontend, band: u64, carry: i64) -> i64 {
+    let start = if band == 0 { 0 } else { ENDS[band - 1] }
+    let sum = carry
+    let next: i64 = 0
+    for i in start..ENDS[band] {
+        let bin = f.bins[i]
+        sum += bin.weight * f.power[i + 5]
+        next += bin.inverse * f.power[i + 5]
+    }
+    f.sums[band] = sum
+    next
+}
+
+@inline(always)
+priv fn eight_bands(mut f: Frontend, start: u64, carry: i64) -> i64 {
+    let next = accumulate(mut f, start, carry)
+    next = accumulate(mut f, start + 1, next)
+    next = accumulate(mut f, start + 2, next)
+    next = accumulate(mut f, start + 3, next)
+    next = accumulate(mut f, start + 4, next)
+    next = accumulate(mut f, start + 5, next)
+    next = accumulate(mut f, start + 6, next)
+    accumulate(mut f, start + 7, next)
+}
+
+priv fn filterbank() -> [Bin; 236] {
+    let bins = [Bin { weight: 0, inverse: 0 }; 236]
+    let low = mel(125.0)
+    let step = (mel(7500.0) - low) / 41.0
+    let start = low
+    let k: u64 = 5
+    for band in 0..41 {
+        let end = low + step * (band + 1).to_f32()
+        while mel(k.to_f32() * 31.25) <= end {
+            let w = (end - mel(k.to_f32() * 31.25)) / (end - start)
+            bins[k - 5] = Bin {
+                weight: (w * 4096.0 + 0.5).to_i64(),
+                inverse: ((1.0 - w) * 4096.0 + 0.5).to_i64()
+            }
+            k += 1
+        }
+        // The top edge may round just below bin 240. Its missing
+        // coefficient is zero, so the zero-initialized last slot works too.
+        assert ENDS[band] == k - 5 || (band == 40 && k == 240)
+        start = end
+    }
+    bins
+}
+
+priv fn gain_at(x: i64) -> i64 {
+    let y = 2097152.0 * (x.to_f32() / 128.0 + 80.0).pow(-0.95)
+    std.num.min((y + 0.5).to_i64(), 32767)
+}
+
+priv fn gain_table() -> [i64; 126] {
+    let g: [i64; 126] = [0; 126]
+    g[0] = gain_at(0)
+    g[1] = gain_at(1)
+    let x: i64 = 2
+    for i in 2..33 {
+        let a = gain_at(x)
+        let b = gain_at(x + x / 2)
+        let c = gain_at(2 * x)
+        let slope = 4 * (b - a) - (c - a)
+        let j = i * 4 - 6
+        g[j] = a
+        g[j+1] = slope
+        g[j+2] = c - a - slope
+        x *= 2
+    }
+    g
+}
+
+priv fn frontend(input_scale: f32) -> Frontend {
+    let win: [i32; 480] = [0; 480]
+    let quant: [i8; 1024] = [0; 1024]
+    let step: f32 = 6.283185307179586 / 480.0
+    for i in 0..480 {
+        let phase = step * (i.to_f32() + 0.5)
+        win[i] = ((0.5 - 0.5 * phase.cos()) * 4096.0 + 0.5).to_i32()
+    }
+    for i in 0..1024 {
+        let value = (i.to_f32() * (0.0390625 / input_scale) - 128.0).round_ties_even()
+        quant[i] = std.num.clamp(value, -128.0, 127.0).to_i8()
+    }
+    // Combine log correction and quantization. At the pinned input scale
+    // every value beyond the end of this table already saturates to +127.
+    let log_quant: [i8; 4096] = [0; 4096]
+    for i in 0..4096 { log_quant[i] = quant[logarithm(i.to_i64() * 8)] }
+    assert log_quant[4095] == 127
+    Frontend {
+        window: win, pcm: [0; 480], samples: [0; 512], twiddle: roots(),
+        scratch: [Complex { r: 0, i: 0 }; 256], power: [0; 256], bins: filterbank(),
+        sums: [0; 42], noise: [0; 40], gains: gain_table(),
+        log_quant: log_quant, pending: 0, row: 0
+    }
+}
+
+priv fn bits(x: i64) -> i64 { 64 - x.to_u64().leading_zeros().to_i64() }
+
+@overflow(wrap)
+priv fn gain(x: i64, lut: [i64]) -> i64 {
+    if x <= 2 { return lut[x.to_u64()] }
+    let interval = bits(x)
+    let j = (4 * interval - 6).to_u64()
+    let f = ((x << 11) >> interval) & 1023
+    let slope = ((lut[j + 2] * f) >> 5) + lut[j + 1] * 32
+    lut[j] + ((slope * f + 16384) >> 15)
+}
+
+@overflow(wrap)
+priv fn logarithm(x: i64) -> u64 {
+    if x <= 1 { return 0 }
+    let integer = bits(x) - 1
+    let frac = ((x << 16) >> integer) - 65536
+    let seg = (frac >> 9).to_u64()
+    let a = LOG_CORRECTION[seg]
+    let adjust = ((LOG_CORRECTION[seg + 1] - a) * (frac & 511)) >> 16
+    let log2 = (integer << 16) + frac + a + adjust
+    let natural = (45426 * log2 + 32768) >> 16
+    ((natural * 64 + 32768) >> 16).to_u64()
+}
+
+@overflow(wrap)
+priv fn channel_value(mut f: Frontend, band: u64, shift: i64) -> i8 {
+    let signal = (f.sums[band + 1].to_f64().sqrt() + 0.5).to_i64() >> shift
+    let smooth: i64 = if band % 2 == 0 { 409 } else { 983 }
+    let scaled_signal = signal * 1024
+    let estimate = (scaled_signal * smooth + f.noise[band] * (16384 - smooth)) >> 14
+    f.noise[band] = estimate
+    let clean = std.num.max((signal * 819) >> 14, (scaled_signal - estimate) >> 10)
+    let snr = (clean * gain(estimate, f.gains)) >> 6
+    let shrunk = if snr < 8192 { (snr * snr) >> 20 } else { (snr >> 6) - 64 }
+    f.log_quant[std.num.min(shrunk.to_u64(), 4095)]
+}
+
+// Process one 10 ms hop. Three complete feature rows form one MixedNet input.
+@overflow(wrap)
+priv fn step(mut f: Frontend, pcm: [u8], mut features: [i8]) -> bool {
+    step_fft(mut f, pcm, mut features, portable_fft)
+}
+
+@overflow(wrap)
+priv fn portable_fft(mut f: Frontend, shift: i64) {
+    for i in 0..480 { f.samples[i] = (f.samples[i] << shift.to_i32()).to_i16().to_i32() }
+    spectrum(f.samples, f.twiddle, mut f.scratch, mut f.power)
+}
+
+@overflow(wrap)
+priv fn step_fft(mut f: Frontend, pcm: [u8], mut features: [i8], transform: |mut Frontend, i64| -> ()) -> bool {
+    for i in 0..20 {
+        let block = std.simd.i16x8.load(pcm, i * 16)
+        std.simd.i32x8.store_slice(std.simd.i32x8.widen_i16(block), mut f.pcm, f.pending + 8 * i)
+    }
+    if f.pending < 320 {
+        f.pending += 160
+        return false
+    }
+    let zero = std.simd.i32x8.splat(0)
+    let maxima = zero
+    for block in 0..60 {
+        let i = block * 8
+        let samples = std.simd.i32x8.load_slice(f.pcm, i)
+        let weights = std.simd.i32x8.load_slice(f.window, i)
+        let x = (samples * weights) >> std.simd.i32x8.splat(12)
+        std.simd.i32x8.store_slice(x, mut f.samples, i)
+        // Match the reference int16 peak reduction at -32768.
+        let magnitude = std.simd.i32x8.max(x, zero - x)
+        maxima = std.simd.i32x8.max(maxima, magnitude & std.simd.i32x8.splat(32767))
+    }
+    let peak: i32 = 0
+    for m in std.simd.i32x8.to_array(maxima) { peak = std.num.max(peak, m) }
+    for i in 0..320 { f.pcm[i] = f.pcm[160 + i] }
+    let shift = 15 - bits(peak.to_i64())
+    transform(mut f, shift)
+    // Each successive mel interval contributes to two adjacent bands.
+    // Accumulate locally instead of scattering two writes per FFT bin.
+    let carry = eight_bands(mut f, 0, 0)
+    carry = eight_bands(mut f, 8, carry)
+    carry = eight_bands(mut f, 16, carry)
+    carry = eight_bands(mut f, 24, carry)
+    carry = eight_bands(mut f, 32, carry)
+    let _ = accumulate(mut f, 40, carry)
+    for i in 0..40 { features[40 * f.row + i] = channel_value(mut f, i, shift) }
+    f.row = (f.row + 1) % 3
+    f.row == 0
+}
+
+test "30 ms window plus two hops makes one input" {
+    let f = frontend(0.101960786)
+    let pcm: Vec<u8> = []
+    for _ in 0..320 { pcm.push(0) }
+    let values = blank(120)
+    for _ in 0..4 { assert !step(mut f, pcm, mut values) }
+    assert step(mut f, pcm, mut values)
+    for v in values { assert v == -128 }
+}
+
+test "folded log saturates only where the original quantizer does" {
+    let scale: f32 = 0.101960786
+    let f = frontend(scale)
+    for x in 0..65536 {
+        let y = logarithm(x.to_i64() * 8).to_f32()
+        let value = (y * (0.0390625 / scale) - 128.0).round_ties_even()
+        assert f.log_quant[std.num.min(x, 4095)] == std.num.clamp(value, -128.0, 127.0).to_i8()
+    }
+}

@@ -1,0 +1,157 @@
+namespace wake
+
+// Fixed-point real FFT for 512 samples. The packed radix-4 decomposition and
+// Q15 rounding follow Kiss FFT, copyright 2003-2004 Mark Borgerding.
+// See THIRD_PARTY.md for the license.
+@repr(C)
+@derive(Copy)
+pub struct Complex {
+    r: i32
+    i: i32
+}
+
+@overflow(wrap)
+priv fn plus(a: Complex, b: Complex) -> Complex {
+    Complex { r: a.r + b.r, i: a.i + b.i }
+}
+
+@overflow(wrap)
+priv fn minus(a: Complex, b: Complex) -> Complex {
+    Complex { r: a.r - b.r, i: a.i - b.i }
+}
+
+@overflow(wrap)
+priv fn q15(x: i32) -> i32 { (x + 16384) >> 15 }
+
+@overflow(wrap)
+priv fn scaled(a: Complex, factor: i32) -> Complex {
+    Complex { r: q15(a.r * factor), i: q15(a.i * factor) }
+}
+
+@overflow(wrap)
+priv fn rotate(a: Complex, b: Complex) -> Complex {
+    Complex { r: q15(a.r * b.r - a.i * b.i), i: q15(a.r * b.i + a.i * b.r) }
+}
+
+priv fn roots() -> [Complex; 512] {
+    let table = [Complex { r: 0, i: 0 }; 512]
+    for k in 0..512 {
+        let phase = -3.141592653589793 * k.to_f64() / 256.0
+        table[k] = Complex {
+            r: (0.5 + phase.cos() * 32767.0).floor().to_i32(),
+            i: (0.5 + phase.sin() * 32767.0).floor().to_i32()
+        }
+    }
+    table
+}
+
+@overflow(wrap)
+priv fn energy(x: Complex) -> i64 {
+    (x.r * x.r + x.i * x.i).to_i64()
+}
+
+@overflow(wrap)
+priv fn spectrum(samples: [i32; 512], tw: [Complex; 512], mut buf: [Complex; 256], mut power: [i64; 256]) {
+    // Pack even and odd samples into a complex sequence, reversing base-4 digits.
+    for k in 0..256 {
+        let j = (k % 4) * 64 + (k / 4 % 4) * 16 + (k / 16 % 4) * 4 + k / 64
+        buf[j] = Complex { r: samples[k * 2], i: samples[k * 2 + 1] }
+    }
+    first_stage(mut buf)
+    four_lanes(4, tw, mut buf)
+    four_lanes(16, tw, mut buf)
+    four_lanes(64, tw, mut buf)
+    // DC and Nyquist are outside the mel filter bank.
+    for k in 1..129 {
+        let a = scaled(buf[k], 16383)
+        let b = scaled(Complex { r: buf[256 - k].r, i: -buf[256 - k].i }, 16383)
+        let sum = plus(a, b)
+        let t = rotate(minus(a, b), tw[k + 128])
+        power[k] = energy(Complex { r: (sum.r + t.r) >> 1, i: (sum.i + t.i) >> 1 })
+        power[256 - k] = energy(Complex { r: (sum.r - t.r) >> 1, i: (t.i - sum.i) >> 1 })
+    }
+}
+
+// At stride one the Q15 twiddle is (32767, 0). Every scaled component
+// has magnitude <= 8192, so rotation rounds back to the input exactly.
+@overflow(wrap)
+priv fn first_stage(mut buf: [Complex; 256]) {
+    for block in 0..64 {
+        let j = block * 4
+        let a = scaled(buf[j], 8191)
+        let b = scaled(buf[j + 1], 8191)
+        let c = scaled(buf[j + 2], 8191)
+        let d = scaled(buf[j + 3], 8191)
+        let diff = minus(b, d)
+        let rot = Complex { r: diff.i, i: -diff.r }
+        buf[j] = plus(plus(a, c), plus(b, d))
+        buf[j + 1] = plus(minus(a, c), rot)
+        buf[j + 2] = minus(plus(a, c), plus(b, d))
+        buf[j + 3] = minus(minus(a, c), rot)
+    }
+}
+
+// Later stages have contiguous groups of four independent butterflies.
+@derive(Copy)
+priv struct Quad {
+    r: simd<i32, 4>
+    i: simd<i32, 4>
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack4(x: [Complex], j: u64, stride: u64) -> Quad {
+    let a = x[j]
+    let b = x[j + stride]
+    let c = x[j + 2 * stride]
+    let d = x[j + 3 * stride]
+    Quad { r: std.simd.i32x4.from_array([a.r,b.r,c.r,d.r]), i: std.simd.i32x4.from_array([a.i,b.i,c.i,d.i]) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store4(mut x: [Complex], j: u64, q: Quad) {
+    let a = std.simd.i32x4.to_array(q.r)
+    let b = std.simd.i32x4.to_array(q.i)
+    for k in 0..4 { x[j+k] = Complex { r: a[k], i: b[k] } }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q15x4(x: simd<i32, 4>) -> simd<i32, 4> {
+    (x + std.simd.i32x4.splat(16384)) >> std.simd.i32x4.splat(15)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scaled4(x: [Complex], j: u64) -> Quad {
+    let q = pack4(x, j, 1)
+    let factor = std.simd.i32x4.splat(8191)
+    Quad { r: q15x4(q.r * factor), i: q15x4(q.i * factor) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rotate4(a: Quad, b: Quad) -> Quad {
+    Quad { r: q15x4(a.r * b.r - a.i * b.i), i: q15x4(a.r * b.i + a.i * b.r) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn four_lanes(m: u64, tw: [Complex; 512], mut buf: [Complex; 256]) {
+    for block in 0..(64 / m) {
+        for lane in 0..(m / 4) {
+            let j = block * 4 * m + lane * 4
+            let step = 128 / m
+            let w = lane * 4 * step
+            let a = scaled4(buf, j)
+            let b = rotate4(scaled4(buf, j + m), pack4(tw, w, step))
+            let c = rotate4(scaled4(buf, j + 2*m), pack4(tw, 2*w, 2*step))
+            let d = rotate4(scaled4(buf, j + 3*m), pack4(tw, 3*w, 3*step))
+            store4(mut buf, j, Quad { r: a.r+c.r+b.r+d.r, i: a.i+c.i+b.i+d.i })
+            store4(mut buf, j+m, Quad { r: a.r-c.r+b.i-d.i, i: a.i-c.i-b.r+d.r })
+            store4(mut buf, j+2*m, Quad { r: a.r+c.r-b.r-d.r, i: a.i+c.i-b.i-d.i })
+            store4(mut buf, j+3*m, Quad { r: a.r-c.r-b.i+d.i, i: a.i-c.i+b.r-d.r })
+        }
+    }
+}

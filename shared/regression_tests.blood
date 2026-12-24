@@ -1,0 +1,72 @@
+namespace wake
+
+// Deterministic amplitude and full-scale signals. Each digest covers every
+// quantized input tensor (120 bytes each) and its uint8 output score.
+// Captured from the original fixed-point Windows engine before its removal.
+priv fn reference_trace(edges: bool) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read("Models/hey_skydive.tflite")?
+    let .Some(net) = network(data) else {
+        assert false
+        return []
+    }
+    let f = frontend(scale(data, tensor(data, 0), 0).to_f32())
+    let pcm: Vec<u8> = []
+    let trace: Vec<u8> = []
+    let hops: u64 = if edges { 600 } else { 1200 }
+    for hop in 0..hops {
+        pcm.clear()
+        for j in 0..160 {
+            let i = hop * 160 + j
+            let x = ((i * 7919 + i * i * 37) % 65536).to_i64() - 32768
+            let one: i64 = 1
+            let sample = x / (one << ((i / 8000) % 15).to_i64())
+            if edges {
+                sample = match i / 16000 {
+                    0 => 0,
+                    1 => 32767,
+                    2 => -32768,
+                    3 => if i % 2 == 1 { 32767 } else { -32768 },
+                    4 => if i % 32 < 16 { 32767 } else { -32768 },
+                    _ => if i % 317 == 0 { 32767 } else { 0 }
+                }
+            }
+            pcm.push(sample.to_u8())
+            pcm.push((sample >> 8).to_u8())
+        }
+        if step(mut f, pcm, mut net.features) {
+            for x in net.features { trace.push(x.to_u8()) }
+            trace.push((infer(mut net) * 256.0).to_u8())
+        }
+    }
+    trace
+}
+
+test "reference parity on amplitude sweep" {
+    provide { std.sys.Host } {
+        let trace = reference_trace(false)?
+        assert trace.len() == 399 * 121
+        let expected: [u8; 32] = [
+            0xf5, 0x12, 0x92, 0x51, 0x1f, 0x25, 0x81, 0xeb,
+            0xe6, 0xdb, 0xe2, 0x5f, 0xfd, 0x39, 0xe3, 0x6b,
+            0x97, 0xb5, 0x74, 0x47, 0x0f, 0xe2, 0xf3, 0x29,
+            0x33, 0x06, 0x7b, 0x43, 0x47, 0x24, 0x57, 0xd1
+        ]
+        let actual = std.crypto.sha256(trace)
+        for i in 0..32 { assert actual[i] == expected[i] }
+    }
+}
+
+test "reference parity on full scale, square waves and impulses" {
+    provide { std.sys.Host } {
+        let trace = reference_trace(true)?
+        assert trace.len() == 199 * 121
+        let expected: [u8; 32] = [
+            0xac, 0xe3, 0x88, 0xc9, 0xd4, 0x6c, 0x23, 0xde,
+            0xa9, 0x85, 0x97, 0x59, 0x81, 0xaa, 0xe5, 0x50,
+            0x72, 0xc8, 0x25, 0x91, 0x9d, 0x80, 0x20, 0xca,
+            0x18, 0x32, 0x7d, 0xe5, 0xce, 0x26, 0x12, 0x2d
+        ]
+        let actual = std.crypto.sha256(trace)
+        for i in 0..32 { assert actual[i] == expected[i] }
+    }
+}

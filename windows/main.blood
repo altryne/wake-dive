@@ -1,0 +1,76 @@
+namespace wakedive
+
+priv fn score(mut engine: wake.Engine, pcm: [u8]) -> u8 needs { std.sys.Stdio } {
+    if pcm.len() < 1600 || pcm.len() % 2 != 0 {
+        std.sys.Stdio.eprintln("Expected at least 50 ms of raw 16 kHz mono signed 16-bit little-endian PCM.")
+        return 2
+    }
+    let count: u64 = 0
+    let peak: f32 = 0.0
+    // Exercise the same 80 ms chunk boundaries as the Windows capture loop.
+    let hit = false
+    let offset: u64 = 0
+    while offset < pcm.len() {
+        let end = std.num.min(offset + AUDIO, pcm.len())
+        let result = wake.process(mut engine, pcm[offset..end], 0.96, true)
+        count += result.count
+        peak = std.num.max(peak, result.highest)
+        if result.triggered { hit = true }
+        offset = end
+    }
+    std.sys.Stdio.eprintln("inferences=$count peak=$peak detected=$hit")
+    if hit { return 0 }
+    1
+}
+
+priv fn run() -> u8 needs { std.Unsafe, Win, UI, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let args = std.os.args()
+    let exe = std.sys.Process.self_path() ?? ""
+    if args.len() == 1 && args[0] == "speaker-check" { return speaker_check(exe) }
+    if args.len() == 3 && args[0] == "compare" { return compare_samples(exe, args[1], args[2]) }
+    let gui = args.is_empty() || (args.len() == 1 && (args[0] == "tray" || args[0] == "tray-wake" || args[0] == "tray-listen" || args[0] == "ui-check" || args[0] == "test-local"))
+    let scoring = args.len() == 2 && args[0] == "score"
+    if !gui && !scoring && (args.len() != 1 || (args[0] != "detect" && args[0] != "probe")) {
+        std.sys.Stdio.eprintln("WakeDive-cli.exe detect | probe | score FILE.pcm")
+        return 2
+    }
+    let path = std.path.join(std.path.parent(exe.replace("\\", "/")) ?? ".", "hey_skydive.tflite")
+    let data = std.sys.Fs.read(path) ?? []
+    let .Some(engine) = wake.engine(data) else {
+        if gui { alert(0, "Keep the original hey_skydive.tflite file next to WakeDive.exe.") }
+        std.sys.Stdio.eprintln("Missing or incorrect Hey Skydive model next to the executable.")
+        return 2
+    }
+    if scoring {
+        let pcm = std.sys.Fs.read(args[1]) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Cannot read PCM file.")
+                return 2
+            }
+        }
+        return score(mut engine, pcm)
+    }
+    if Win.init(0, 2) < 0 {
+        if gui { alert(0, "Windows COM initialization failed.") }
+        std.sys.Stdio.eprintln("Windows COM initialization failed.")
+        return 2
+    }
+    defer { Win.uninit() }
+    if gui { return desktop(exe, mut engine, if args.is_empty() { "" } else { args[0] }) }
+    if !interactive() || mic_state(0, true) != 0 {
+        std.sys.Stdio.eprintln("Desktop locked, microphone busy or capture endpoint unavailable.")
+        return 2
+    }
+    if args[0] == "probe" {
+        if Win.admin() == 0 { std.sys.Stdio.eprintln("Voice mode requires Windows approval.") }
+        if probe() { return 0 }
+        return 2
+    }
+    listen(mut engine)
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, UI } { run() }
+    }
+}

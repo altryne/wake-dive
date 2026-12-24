@@ -1,3 +1,4 @@
+import BloodWake
 import CoreML
 import CryptoKit
 import Foundation
@@ -56,19 +57,7 @@ public struct Voiceprint: Codable, Equatable, Sendable {
     }
 
     public static func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Float {
-        guard a.count == b.count, !a.isEmpty else { return 0 }
-        var dot: Double = 0
-        var na: Double = 0
-        var nb: Double = 0
-        for i in 0..<a.count {
-            let x = Double(a[i])
-            let y = Double(b[i])
-            dot += x * y
-            na += x * x
-            nb += y * y
-        }
-        guard na > 1e-24, nb > 1e-24 else { return 0 }
-        return Float(dot / sqrt(na * nb))
+        wd_cosine(a, a.count, b, b.count)
     }
 
     public func centroid(matchingDevice deviceName: String? = nil) -> [Float]? {
@@ -272,47 +261,10 @@ public final class SpeakerVerifier: @unchecked Sendable {
     /// Trims leading and trailing low-energy frames using 20 ms RMS windows, keeping a short
     /// 60 ms margin on each side so plosives and trailing tails stay intact.
     public static func trimSilence(_ pcm16: [Int16]) -> (samples: [Int16], rmsDb: Float, peakLinear: Float) {
-        guard !pcm16.isEmpty else { return ([], -90, 0) }
-        let win = 320 // 20 ms @ 16 kHz
-        let numWin = pcm16.count / win
-        guard numWin >= 4 else { return ([], -90, 0) }
-
-        var rms = [Float](repeating: 0, count: numWin)
-        var peak: Float = 0
-        let invScale = 1.0 / (Double(win) * 1_073_741_824.0) // 32768^2
-        for w in 0..<numWin {
-            let base = w * win
-            var sumSq: Int64 = 0
-            for i in 0..<win {
-                let v = Int64(pcm16[base + i])
-                sumSq &+= v &* v
-            }
-            let r = Float(sqrt(Double(sumSq) * invScale))
-            rms[w] = r
-            if r > peak { peak = r }
-        }
-        guard peak >= 0.008 else {
-            return ([], Float(20.0 * log10(max(Double(peak), 1e-6))), peak)
-        }
-        let thr = max(peak * 0.14, 0.005)
-        guard let first = rms.firstIndex(where: { $0 >= thr }),
-              let last = rms.lastIndex(where: { $0 >= thr }) else {
-            return ([], -90, peak)
-        }
-        let startIdx = max(0, (first - 3) * win)
-        let endIdx = min(pcm16.count, (last + 4) * win)
-        var slice = Array(pcm16[startIdx..<endIdx])
-        if slice.count > maxInputSamples {
-            slice = Array(slice.suffix(maxInputSamples))
-        }
-        var sumSq: Int64 = 0
-        for v in slice {
-            let x = Int64(v)
-            sumSq &+= x &* x
-        }
-        let meanSq = Double(sumSq) / (Double(slice.count) * 1_073_741_824.0)
-        let rmsDb = Float(10.0 * log10(max(meanSq, 1e-12)))
-        return (slice, rmsDb, peak)
+        var bounds = [UInt64](repeating: 0, count: 2)
+        var levels: [Float] = [-90, 0]
+        wd_trim(pcm16, pcm16.count, &bounds, 2, &levels, 2)
+        return (Array(pcm16[Int(bounds[0])..<Int(bounds[1])]), levels[0], levels[1])
     }
 
     /// Computes a 512-d L2-normalized speaker embedding from 16 kHz mono Int16 PCM.
@@ -347,7 +299,7 @@ public final class SpeakerVerifier: @unchecked Sendable {
             let res = try await embed(pcm16: pcm16, trim: true)
             let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
             let sim = vp.similarity(to: res.embedding, preferredDevice: preferredDevice)
-            if sim.score >= threshold {
+            if wd_match(sim.score, threshold) == 1 {
                 return .accepted(score: sim.score, threshold: threshold, durationMs: ms)
             } else {
                 return .rejected(score: sim.score, threshold: threshold, durationMs: ms)

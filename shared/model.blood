@@ -1,0 +1,160 @@
+namespace wake
+
+// The topology and tensor indices below apply only to the published model.
+// Verify the *entire* buffer before following any FlatBuffer offsets.
+priv fn supported(data: [u8]) -> bool {
+    if data.len() != 62400 { return false }
+    let expected: [u8; 32] = [0x87, 0x85, 0xc4, 0x3b, 0x84, 0x50, 0x4d, 0xb8, 0x44, 0x4e, 0x8c, 0x79, 0xad, 0x03, 0x5d, 0x94, 0xfd, 0x16, 0x24, 0x0d, 0xaa, 0xe6, 0x92, 0xd2, 0x13, 0x07, 0xff, 0xea, 0xaa, 0x46, 0x32, 0x76]
+    let actual = std.crypto.sha256(data)
+    for i in 0..32 {
+        if actual[i] != expected[i] { return false }
+    }
+    true
+}
+
+pub fn half(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() + 256 * data[at + 1].to_u64()
+}
+
+priv fn word(data: [u8], at: u64) -> u64 {
+    half(data, at) + 65536 * half(data, at + 2)
+}
+
+priv fn target(data: [u8], at: u64) -> u64 {
+    at + word(data, at)
+}
+
+priv fn field(data: [u8], table: u64, slot: u64) -> u64 {
+    let delta = word(data, table).to_i32().to_i64()
+    let vt = (table.to_i64() - delta).to_u64()
+    table + half(data, vt + 4 + 2 * slot)
+}
+
+priv fn vector(data: [u8], table: u64, slot: u64) -> u64 {
+    target(data, field(data, table, slot)) + 4
+}
+
+@derive(Copy)
+priv struct Tensor {
+    scales: u64
+    zero: i32
+    payload: u64
+    size: u64
+}
+
+priv fn tensor(data: [u8], index: u64) -> Tensor {
+    let root = word(data, 0)
+    let graph = target(data, vector(data, root, 2))
+    let t = target(data, vector(data, graph, 0) + 4 * index)
+    let q = target(data, field(data, t, 4))
+    let zero = word(data, vector(data, q, 3)).to_i32()
+    let slot = word(data, field(data, t, 2))
+    let payload: u64 = 0
+    let size: u64 = 0
+    if index >= 20 && index <= 43 {
+        let buf = target(data, vector(data, root, 4) + 4 * slot)
+        payload = vector(data, buf, 0)
+        size = word(data, payload - 4)
+    }
+    Tensor { scales: vector(data, q, 2), zero: zero, payload: payload, size: size }
+}
+
+priv fn scale(data: [u8], t: Tensor, channel: u64) -> f64 {
+    let offset = if word(data, t.scales - 4) == 1 { t.scales } else { t.scales + channel * 4 }
+    std.f32.from_bits(word(data, offset).to_u32()).to_f64()
+}
+
+priv fn multiplier(mut params: Vec<i32>, ratio: f64) {
+    let m = ratio
+    let shift: i32 = 0
+    while m < 0.5 {
+        m *= 2.0
+        shift -= 1
+    }
+    while m >= 1.0 {
+        m *= 0.5
+        shift += 1
+    }
+    let fixed = (m * 2147483648.0).round().to_i64()
+    if fixed == 2147483648 {
+        fixed /= 2
+        shift += 1
+    }
+    params.push(fixed.to_i32())
+    // Every channel of the SHA-pinned model has a positive right shift.
+    assert shift < 0 && shift > -31
+    params.push(1 << (-shift - 1))
+    params.push(-shift)
+}
+
+// Split temporal kernels are right-aligned at the newest frame.
+priv fn layer_from(data: [u8], op: u64, channels: u64, depthwise: bool, split: bool) -> Layer {
+    let inputs: [u64; 12] = [54, 58, 59, 68, 70, 72, 78, 80, 82, 84, 85, 88]
+    let outputs: [u64; 12] = [56, 59, 60, 69, 71, 73, 79, 81, 83, 85, 86, 89]
+    let parts: u64 = if split { 2 } else { 1 }
+    let width = channels / parts
+    let out = tensor(data, outputs[op])
+    let params: Vec<i32> = [out.zero, -128, 127]
+    let length = tensor(data, 43 - 2 * (op + parts - 1)).size / width
+    let weights = blank(length * channels)
+    for v in mut weights { v = 0 }
+    for part in 0..parts {
+        let idx = op + part
+        let input = tensor(data, inputs[idx])
+        let w = tensor(data, 43 - 2 * idx)
+        let bias = tensor(data, 42 - 2 * idx)
+        let taps = w.size / width
+        let ratio = scale(data, input, 0) / scale(data, out, 0)
+        for c in 0..width {
+            let sum: i32 = 0
+            for k in 0..taps {
+                let src = if depthwise { k * width + c } else { c * taps + k }
+                let dst = if depthwise { (length - taps + k) * channels + part * width + c } else { src }
+                let v = data[w.payload + src].to_i8()
+                weights[dst] = v
+                sum += v.to_i32()
+            }
+            params.push(word(data, bias.payload + 4 * c).to_i32() - input.zero * sum)
+            multiplier(mut params, ratio * scale(data, w, c))
+        }
+    }
+    Layer { weights: weights, params: params }
+}
+
+priv fn network(data: [u8]) -> Option<Network> {
+    if !supported(data) { return .None }
+    let net = Network {
+        weights: [0; 25120], params: [0; 2082], history: [-128; 4584],
+        features: [-128; 120], logistic: [0.0; 256]
+    }
+    let w: u64 = 0
+    let p: u64 = 0
+    let ops: [u64; 10] = [0, 1, 2, 3, 5, 6, 8, 9, 10, 11]
+    let widths: [u64; 10] = [32, 32, 64, 64, 64, 64, 64, 64, 64, 1]
+    for i in 0..10 {
+        let layer = layer_from(data, ops[i], widths[i], i % 2 == 1 && i != 9, i == 3 || i == 5)
+        for x in layer.weights {
+            net.weights[w] = x
+            w += 1
+        }
+        for x in layer.params {
+            net.params[p] = x
+            p += 1
+        }
+    }
+    assert w == net.weights.len() && p == net.params.len()
+    let logit = tensor(data, 89)
+    for j in 0..256 {
+        let x = (j.to_i32() - 128 - logit.zero).to_f64() * scale(data, logit, 0)
+        let q = (256.0 / (1.0 + (-x).exp())).round()
+        net.logistic[j] = std.num.min(q, 255.0).to_f32() / 256.0
+    }
+    .Some(net)
+}
+
+test "reject malformed models before reading offsets" {
+    assert !supported(b"TFL3")
+    let bytes: Vec<u8> = []
+    for _ in 0..62400 { bytes.push(0) }
+    assert !supported(bytes)
+}

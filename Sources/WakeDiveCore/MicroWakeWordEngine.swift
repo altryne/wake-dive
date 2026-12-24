@@ -1,4 +1,5 @@
-import CMicroFrontend
+import Accelerate
+import BloodWake
 import Foundation
 
 public struct MicroWakeWordManifest: Codable {
@@ -43,16 +44,57 @@ public struct EngineProcessResult {
 
 public enum MicroWakeWordError: Error, LocalizedError {
     case manifestLoadFailed(String)
-    case missingDylib(String)
     case missingModel(String)
     case initFailed(String)
 
     public var errorDescription: String? {
         switch self {
         case .manifestLoadFailed(let s): return "Failed to load model manifest: \(s)"
-        case .missingDylib(let s): return "Missing libtensorflowlite_c.dylib: \(s)"
         case .missingModel(let s): return "Missing wake word model: \(s)"
         case .initFailed(let s): return "Failed to initialize microWakeWord: \(s)"
+        }
+    }
+}
+
+// All storage is owned by the engine and used only on its serial queue.
+// The FFT callback borrows the window and writes its power spectrum inline.
+private final class AppleSpectrum {
+    typealias Compute = @convention(c) (UInt64, UnsafePointer<Int32>, Int32, UnsafeMutablePointer<Int64>) -> Void
+    let setup: FFTSetup
+    let time = UnsafeMutablePointer<Float>.allocate(capacity: 512)
+    // A 32-byte gap between 256-float planes substantially reduces the
+    // time spent inside vDSP_fft_zrip on M4. Keep the gap out of conversion.
+    let split = UnsafeMutablePointer<Float>.allocate(capacity: 520)
+    let bins = UnsafeMutablePointer<Int32>.allocate(capacity: 512)
+
+    init(setup: FFTSetup) { self.setup = setup }
+
+    deinit {
+        vDSP_destroy_fftsetup(setup)
+        time.deallocate()
+        split.deallocate()
+        bins.deallocate()
+    }
+
+    static let compute: Compute = { context, samples, shift, power in
+        let fft = Unmanaged<AppleSpectrum>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(context))!).takeUnretainedValue()
+        let work = fft.split
+        var parts = DSPSplitComplex(realp: work, imagp: work + 264)
+        vDSP_vflt32(samples, 1, fft.time, 1, 512)
+        fft.time.withMemoryRebound(to: DSPComplex.self, capacity: 256) {
+            vDSP_ctoz($0, 2, &parts, 1, 256)
+        }
+        vDSP_fft_zrip(fft.setup, &parts, 1, 9, FFTDirection(FFT_FORWARD))
+        // Real FFT returns twice the DFT. Scale by 2^shift / (2 * 512).
+        var scale = Float(1 << Int(shift)) / 1024
+        vDSP_vsmul(work, 1, &scale, work, 1, 256)
+        vDSP_vsmul(parts.imagp, 1, &scale, parts.imagp, 1, 256)
+        let bins = fft.bins
+        vDSP_vfixr32(work, 1, bins, 1, 256)
+        vDSP_vfixr32(parts.imagp, 1, bins + 256, 1, 256)
+        for k in 5...240 {
+            let r = bins[k], i = bins[k + 256]
+            power[k] = Int64((r &* r) &+ (i &* i))
         }
     }
 }
@@ -60,23 +102,17 @@ public enum MicroWakeWordError: Error, LocalizedError {
 public final class MicroWakeWordEngine {
     public let manifest: MicroWakeWordManifest
     public let modelURL: URL
-    public let info: WDMicroWakeWordInfo
-
-    private var handle: OpaquePointer?
-    private var window: [Float]
-    private var windowIndex: Int = 0
-    private var windowCount: Int = 0
-    private var probScratch: [Float]
-
+    public let backendName = "blood-mixednet"
+    public let stride = 3
     public var slidingWindowSize: Int { manifest.micro.slidingWindowSize }
     public var defaultCutoff: Float { manifest.micro.probabilityCutoff }
-    public var usingNativeNEON: Bool { info.using_native_neon != 0 }
-    public var backendName: String { usingNativeNEON ? "neon-mixednet" : "tflite" }
 
-    public init(manifestURL: URL, dylibURL: URL?, numThreads: Int32 = 1) throws {
-        if let dylibURL, !FileManager.default.fileExists(atPath: dylibURL.path) {
-            throw MicroWakeWordError.missingDylib(dylibURL.path)
-        }
+    private let state: UnsafeMutablePointer<wake_Engine>
+    private let spectrum: AppleSpectrum?
+    private var io = [Float](repeating: 0, count: 5)
+    private var pendingReset: UInt32 = 0
+
+    public init(manifestURL: URL) throws {
         let data: Data
         do {
             data = try Data(contentsOf: manifestURL)
@@ -94,127 +130,43 @@ public final class MicroWakeWordEngine {
         }
         self.modelURL = modelURL
 
-        var errBuf = [CChar](repeating: 0, count: 512)
-        guard let ctx = wd_mww_create(dylibURL?.path, modelURL.path, numThreads, &errBuf, errBuf.count) else {
-            let msg = String(cString: errBuf)
-            throw MicroWakeWordError.initFailed(msg)
+        let bytes = [UInt8](try Data(contentsOf: modelURL))
+        guard manifest.micro.slidingWindowSize == 5,
+              manifest.micro.featureStepSize == 10 else {
+            throw MicroWakeWordError.initFailed("Blood requires the published Hey Skydive weights and 10 ms / 5-score configuration.")
         }
-        self.handle = ctx
-
-        var info = WDMicroWakeWordInfo()
-        wd_mww_get_info(ctx, &info)
-        self.info = info
-
-        let winSize = max(1, manifest.micro.slidingWindowSize)
-        self.window = [Float](repeating: 0, count: winSize)
-        self.probScratch = [Float](repeating: 0, count: 256)
+        let storage = UnsafeMutablePointer<wake_Engine>.allocate(capacity: 1)
+        memset(storage, 0, MemoryLayout<wake_Engine>.stride)
+        guard wd_init(storage, bytes, bytes.count) == 1 else {
+            storage.deallocate()
+            throw MicroWakeWordError.initFailed("Unsupported or damaged Hey Skydive weights.")
+        }
+        state = storage
+        spectrum = vDSP_create_fftsetup(9, FFTRadix(kFFTRadix2)).map { AppleSpectrum(setup: $0) }
     }
 
-    deinit {
-        if let ctx = handle {
-            wd_mww_destroy(ctx)
-            handle = nil
-        }
-    }
+    deinit { state.deallocate() }
 
     public func reset(keepFrontendWarm: Bool = false) {
-        clearWindow()
-        guard let ctx = handle else { return }
-        if keepFrontendWarm {
-            _ = wd_mww_reset_model(ctx)
-        } else {
-            _ = wd_mww_reset(ctx)
-        }
+        pendingReset = max(pendingReset, keepFrontendWarm ? 2 : 4)
     }
 
-    private func clearWindow() {
-        for i in 0..<window.count { window[i] = 0 }
-        windowIndex = 0
-        windowCount = 0
-    }
-
-    /// Processes 16 kHz mono signed 16-bit PCM samples.
-    /// Must be called from a single serial queue (not thread-safe).
-    public func process(
-        samples: UnsafeBufferPointer<Int16>,
-        cutoff: Float? = nil,
-        runInference: Bool = true
-    ) -> EngineProcessResult {
-        guard let ctx = handle, let base = samples.baseAddress, samples.count > 0 else {
-            return EngineProcessResult(
-                maxMeanProbability: 0,
-                lastMeanProbability: 0,
-                lastRawProbability: 0,
-                triggered: false,
-                inferencesRun: 0
-            )
+    /// Must be called on a single serial queue.
+    public func process(samples: UnsafeBufferPointer<Int16>, cutoff: Float? = nil,
+                        runInference: Bool = true) -> EngineProcessResult {
+        let bytes = UnsafeRawBufferPointer(samples)
+        let flags = pendingReset | (runInference ? 1 : 0)
+        let context = spectrum.map { UInt64(UInt(bitPattern: Unmanaged.passUnretained($0).toOpaque())) } ?? 0
+        let callback = context == 0 ? 0 : unsafeBitCast(AppleSpectrum.compute, to: UInt64.self)
+        guard !bytes.isEmpty, wd_process(state, bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), bytes.count,
+              cutoff ?? defaultCutoff, flags, callback, context, &io, 5) == 1 else {
+            if !bytes.isEmpty { pendingReset = 4 }
+            return EngineProcessResult(maxMeanProbability: 0, lastMeanProbability: 0,
+                lastRawProbability: 0, triggered: false, inferencesRun: 0)
         }
-
-        let needed = max(64, samples.count / 160 + 4)
-        if probScratch.count < needed {
-            probScratch = [Float](repeating: 0, count: needed)
-        }
-
-        let count = probScratch.withUnsafeMutableBufferPointer { buf -> Int32 in
-            wd_mww_process_pcm16(
-                ctx,
-                base,
-                samples.count,
-                runInference ? 1 : 0,
-                buf.baseAddress,
-                Int32(buf.count)
-            )
-        }
-
-        let threshold = cutoff ?? defaultCutoff
-        let n = Int(min(Int32(probScratch.count), max(0, count)))
-        var maxMean: Float = 0
-        var lastMean: Float = 0
-        var lastRaw: Float = 0
-        var triggered = false
-
-        let winCap = window.count
-        for i in 0..<n {
-            let p = probScratch[i]
-            lastRaw = p
-            if windowCount < winCap {
-                windowCount += 1
-            }
-            window[windowIndex] = p
-            windowIndex = (windowIndex + 1) % winCap
-
-            if windowCount == winCap {
-                var sum: Float = 0
-                for j in 0..<winCap { sum += window[j] }
-                let mean = max(0, sum / Float(winCap))
-                lastMean = mean
-                if mean > maxMean { maxMean = mean }
-                if mean > threshold { triggered = true }
-            }
-        }
-
-        return EngineProcessResult(
-            maxMeanProbability: maxMean,
-            lastMeanProbability: lastMean,
-            lastRawProbability: lastRaw,
-            triggered: triggered,
-            inferencesRun: n
-        )
-    }
-
-    public static func resolveDefaultDylibURL(bundle: Bundle = .main) -> URL? {
-        let fm = FileManager.default
-        var candidates: [URL] = []
-        if let fw = bundle.privateFrameworksURL {
-            candidates.append(fw.appendingPathComponent("libtensorflowlite_c.dylib"))
-        }
-        if let exec = bundle.executableURL?.deletingLastPathComponent() {
-            candidates.append(exec.appendingPathComponent("../Frameworks/libtensorflowlite_c.dylib").standardizedFileURL)
-            candidates.append(exec.appendingPathComponent("libtensorflowlite_c.dylib"))
-        }
-        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
-        candidates.append(cwd.appendingPathComponent("Vendor/lib/libtensorflowlite_c.dylib"))
-        return candidates.first { fm.fileExists(atPath: $0.path) }
+        pendingReset = 0
+        return EngineProcessResult(maxMeanProbability: io[0], lastMeanProbability: io[1],
+            lastRawProbability: io[2], triggered: io[4] == 1, inferencesRun: Int(io[3]))
     }
 
     public static func resolveDefaultManifestURL(customPath: String? = nil, bundle: Bundle = .main) -> URL? {

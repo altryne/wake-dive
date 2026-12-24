@@ -1,0 +1,206 @@
+namespace wakedive
+
+// Windows x64 ABI. Handles and interface pointers are 64 bits. All addresses
+// passed to the audio driver live in a fixed GlobalAlloc block until reset.
+extern service Win {
+    fn last_input(@ptr mut info: [u32]) -> i32 = "GetLastInputInfo"
+    fn wsa_init(version: u16, @ptr mut buf: [u64]) -> i32 = "WSAStartup"
+    fn wsa_end() -> i32 = "WSACleanup"
+    fn socket(family: i32, kind: i32, protocol: i32) -> u64 = "socket"
+    fn close_socket(s: u64) -> i32 = "closesocket"
+    fn bind_ip(s: u64, @ptr address: [u32], bytes: i32) -> i32 = "bind"
+    fn socket_name(s: u64, @ptr mut address: [u32], @ptr mut bytes: [i32]) -> i32 = "getsockname"
+    fn sockopt(s: u64, level: i32, key: i32, @ptr value: [u32], n: i32) -> i32 = "setsockopt"
+    fn sock_event(s: u64, window: u64, event: u32, mask: i32) -> i32 = "WSAAsyncSelect"
+    fn udp_send(s: u64, @ptr buf: [u8], n: i32, flags: i32, @ptr dest: [u32], size: i32) -> i32 = "sendto"
+    fn udp_read(s: u64, @ptr mut buf: [u8], n: i32, flags: i32, @ptr mut src: [u32], @ptr mut size: [i32]) -> i32 = "recvfrom"
+    fn uuid(@ptr mut guid: [u32]) -> i32 = "CoCreateGuid"
+    fn library(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn symbol(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn unload(module: u64) -> i32 = "FreeLibrary"
+    @indirect fn ort_base(fp: u64) -> u64
+    @indirect fn ort_api(fp: u64, version: u32) -> u64
+    @indirect fn ort_env(fp: u64, severity: i32, name: std.ffi.CStr, @ptr mut out: [u64]) -> u64
+    @indirect fn ort_session(fp: u64, env: u64, @ptr model: [u8], len: u64, opts: u64, @ptr mut out: [u64]) -> u64
+    @indirect fn ort_get(fp: u64, @ptr mut out: [u64]) -> u64
+    @indirect fn ort_option(fp: u64, opts: u64, n: i32) -> u64
+    @indirect fn ort_tensor(fp: u64, allocator: u64, @ptr shape: [i64], dims: u64, kind: i32, @ptr mut out: [u64]) -> u64
+    @indirect fn ort_data(fp: u64, tensor: u64, @ptr mut out: [u64]) -> u64
+    @indirect fn ort_run(fp: u64, session: u64, opts: u64, @ptr names: [u64], @ptr inputs: [u64], count: u64, @ptr outputs: [u64], n: u64, @ptr mut result: [u64]) -> u64
+    @indirect fn ort_drop(fp: u64, handle: u64)
+    fn protect(@ptr input: [u64], desc: u64, salt: u64, reserved: u64, prompt: u64, flags: u32, @ptr mut output: [u64]) -> i32 = "CryptProtectData"
+    fn decrypt(@ptr input: [u64], desc: u64, salt: u64, reserved: u64, prompt: u64, flags: u32, @ptr mut output: [u64]) -> i32 = "CryptUnprotectData"
+    fn local_free(addr: u64) -> u64 = "LocalFree"
+    fn find(parent: u64, after: u64, @ptr cls: [u16], title: u64) -> u64 = "FindWindowExW"
+    fn process(window: u64, @ptr mut pid: [u32]) -> u32 = "GetWindowThreadProcessId"
+    fn visible(window: u64) -> i32 = "IsWindowVisible"
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn family(handle: u64, @ptr mut size: [u32], @ptr mut name: [u16]) -> i32 = "GetPackageFamilyName"
+    fn image_path(handle: u64, flags: u32, @ptr mut path: [u16], @ptr mut size: [u32]) -> i32 = "QueryFullProcessImageNameW"
+    fn self_pid() -> u32 = "GetCurrentProcessId"
+    fn admin() -> i32 = "IsUserAnAdmin"
+    fn run_as(parent: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: [u16], dir: u64, show: i32) -> i64 = "ShellExecuteW"
+    fn foreground() -> u64 = "GetForegroundWindow"
+    fn focus(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn key_state(key: i32) -> i16 = "GetAsyncKeyState"
+    fn keys(count: u32, @ptr inputs: [u64], size: i32) -> u32 = "SendInput"
+    fn ticks() -> u64 = "GetTickCount64"
+    fn sleep(ms: u32) = "Sleep"
+    @indirect fn cast(fp: u64, obj: u64, @ptr iid: [u32], @ptr mut out: [u64]) -> i32
+    fn alloc(flags: u32, size: u64) -> u64 = "GlobalAlloc"
+    fn free(addr: u64) -> u64 = "GlobalFree"
+    fn event(attrs: Option<std.ffi.Ptr<u8>>, manual: i32, initial: i32, name: Option<std.ffi.Ptr<u16>>) -> u64 = "CreateEventW"
+    fn wait(handle: u64, timeout: u32) -> u32 = "WaitForSingleObject"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn desktop(flags: u32, inherit: i32, rights: u32) -> u64 = "OpenInputDesktop"
+    fn desktop_name(handle: u64, kind: i32, @ptr mut buf: [u16], size: u32, @ptr mut used: [u32]) -> i32 = "GetUserObjectInformationW"
+    fn close_desktop(handle: u64) -> i32 = "CloseDesktop"
+    fn open(@ptr mut out: [u64], device: u32, @ptr format: [u16], callback: u64, user: u64, flags: u32) -> u32 = "waveInOpen"
+    fn prepare(mic: u64, header: u64, size: u32) -> u32 = "waveInPrepareHeader"
+    fn enqueue(mic: u64, header: u64, size: u32) -> u32 = "waveInAddBuffer"
+    fn start(mic: u64) -> u32 = "waveInStart"
+    fn reset(mic: u64) -> u32 = "waveInReset"
+    fn unprepare(mic: u64, header: u64, size: u32) -> u32 = "waveInUnprepareHeader"
+    fn finish(mic: u64) -> u32 = "waveInClose"
+    fn init(reserved: u64, flags: u32) -> i32 = "CoInitializeEx"
+    fn uninit() = "CoUninitialize"
+    fn create(@ptr cls: [u32], outer: u64, context: u32, @ptr iid: [u32], @ptr mut out: [u64]) -> i32 = "CoCreateInstance"
+    fn clear(@ptr mut variant: [u64]) -> i32 = "PropVariantClear"
+    @indirect fn release(fp: u64, obj: u64) -> u32
+    @indirect fn default_device(fp: u64, obj: u64, flow: i32, role: i32, @ptr mut out: [u64]) -> i32
+    @indirect fn query(fp: u64, obj: u64, @ptr iid: [u32], context: u32, options: u64, @ptr mut out: [u64]) -> i32
+    @indirect fn object(fp: u64, obj: u64, @ptr mut out: [u64]) -> i32
+    @indirect fn integer(fp: u64, obj: u64, @ptr mut out: [i32]) -> i32
+    @indirect fn item(fp: u64, obj: u64, index: i32, @ptr mut out: [u64]) -> i32
+    @indirect fn property(fp: u64, obj: u64, @ptr key: [u32], @ptr mut value: [u64]) -> i32
+    @indirect fn launch(fp: u64, obj: u64, @ptr app: [u16], args: u64, flags: u32, @ptr mut pid: [u32]) -> i32
+}
+
+// The first word of each live COM interface is its vtable. All slot indices
+// below include the three IUnknown methods. Release in reverse acquisition order.
+priv fn method(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(obj).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+priv fn release(obj: u64) needs { std.Unsafe, Win } {
+    let _ = Win.release(method(obj, 2), obj)
+}
+
+priv fn interactive() -> bool needs { std.Unsafe, Win } {
+    let desk = Win.desktop(0, 0, 1)
+    if desk == 0 { return false }
+    defer { let _ = Win.close_desktop(desk) }
+    let name: [u16; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let used: [u32; 1] = [0]
+    if Win.desktop_name(desk, 2, mut name, 16, mut used) == 0 { return false }
+    std.utf16.utf16_to_utf8_lossy(name[..7]).lower() == "default"
+}
+
+priv fn report_device(device: u64) needs { std.Unsafe, Win, std.sys.Stdio } {
+    let store: [u64; 1] = [0]
+    if Win.item(method(device, 4), device, 0, mut store) < 0 { return }
+    defer { release(store[0]) }
+    // PKEY_Device_FriendlyName, PROPVARIANT (VT_LPWSTR).
+    let key: [u32; 5] = [0xa45c254e, 0x4efd_df1c, 0xd1672080, 0xe050a846, 14]
+    let value: [u64; 3] = [0, 0, 0]
+    if Win.property(method(store[0], 5), store[0], key, mut value) < 0 { return }
+    defer { let _ = Win.clear(mut value) }
+    if value[0] & 65535 == 31 && value[1] != 0 {
+        let name: Vec<u16> = []
+        let ptr = std.ffi.Ptr.from_raw<u16>(value[1])
+        for i in 0..512 {
+            let ch = ptr.read_at(i)
+            if ch == 0 { break }
+            name.push(ch)
+        }
+        std.sys.Stdio.eprintln("Default microphone: ${std.utf16.utf16_to_utf8_lossy(name)}")
+    }
+}
+
+priv fn property_number(element: u64, slot: u64) -> i32 needs { std.Unsafe, Win } {
+    let v: [i32; 1] = [0]
+    // GetProcessId can return a nonzero success code for a shared session.
+    if Win.integer(method(element, slot), element, mut v) != 0 { return -1 }
+    v[0]
+}
+
+// -1 = unavailable, 0 = idle, 1 = other recorder, 2 = target recording.
+// Skydive can select a different input from the Windows multimedia default.
+priv fn mic_state(target: u32, report: bool) -> i32 needs { std.Unsafe, Win, std.sys.Stdio } {
+    let cls: [u32; 4] = [0xbcde0395, 0x467ce52f, 0x57c43d8e, 0x2e699192]
+    let enumerator: [u32; 4] = [0xa95664d2, 0x4f359614, 0x8dde46a7, 0xe61736b6]
+    let devices: [u64; 1] = [0]
+    if Win.create(cls, 0, 23, enumerator, mut devices) < 0 { return -1 }
+    defer { release(devices[0]) }
+    if report {
+        let default_mic: [u64; 1] = [0]
+        if Win.default_device(method(devices[0], 4), devices[0], 1, 1, mut default_mic) < 0 { return -1 }
+        report_device(default_mic[0])
+        release(default_mic[0])
+    }
+    let endpoints: [u64; 1] = [0]
+    if Win.default_device(method(devices[0], 3), devices[0], 1, 1, mut endpoints) < 0 { return -1 }
+    defer { release(endpoints[0]) }
+    let count = property_number(endpoints[0], 3)
+    if count <= 0 { return -1 }
+    let state: i32 = 0
+    for i in 0..count.to_u64() {
+        let device: [u64; 1] = [0]
+        if Win.item(method(endpoints[0], 4), endpoints[0], i.to_i32(), mut device) < 0 { return -1 }
+        defer { release(device[0]) }
+        let status = endpoint_state(device[0], target)
+        if status == 2 { return 2 }
+        if status == 1 || (status < 0 && state == 0) { state = status }
+    }
+    state
+}
+
+priv fn endpoint_state(device: u64, target: u32) -> i32 needs { std.Unsafe, Win } {
+    let manager_id: [u32; 4] = [0x77aa99a0, 0x484f1bd6, 0x652cc78b, 0x6f9b9a4c]
+    let manager: [u64; 1] = [0]
+    if Win.query(method(device, 3), device, manager_id, 23, 0, mut manager) < 0 { return -1 }
+    defer { release(manager[0]) }
+    let sessions: [u64; 1] = [0]
+    if Win.object(method(manager[0], 5), manager[0], mut sessions) < 0 { return -1 }
+    defer { release(sessions[0]) }
+    let count: [i32; 1] = [0]
+    if Win.integer(method(sessions[0], 3), sessions[0], mut count) < 0 { return -1 }
+    if count[0] < 0 { return -1 }
+    let busy: i32 = 0
+    for i in 0..count[0].to_u64() {
+        let session: [u64; 1] = [0]
+        if Win.item(method(sessions[0], 4), sessions[0], i.to_i32(), mut session) < 0 { return -1 }
+        defer { release(session[0]) }
+        let state: [i32; 1] = [0]
+        if Win.integer(method(session[0], 3), session[0], mut state) < 0 { return -1 }
+        if state[0] != 1 { continue }
+
+        // IAudioSessionControl2.GetProcessId identifies the actual recording app.
+        let iid: [u32; 4] = [0xbfb7ff88, 0x4fc97239, 0xc907a28f, 0x6d9cbe50]
+        let ctrl: [u64; 1] = [0]
+        if Win.cast(method(session[0], 0), session[0], iid, mut ctrl) < 0 {
+            busy = 1
+            continue
+        }
+        defer { release(ctrl[0]) }
+        let pid = property_number(ctrl[0], 14)
+        if pid > 0 && pid.to_u32() == Win.self_pid() { continue }
+        if pid > 0 && pid.to_u32() == target { return 2 }
+        busy = 1
+        if target == 0 { return busy }
+    }
+    busy
+}
+
+priv fn skydive(launch: bool) -> bool needs { std.Unsafe, Win } {
+    let cls: [u32; 4] = [0x45ba127d, 0x46ea10a8, 0xea56b78a, 0x3c947890]
+    let iid: [u32; 4] = [0x2e941141, 0x47567f97, 0xec9d1dba, 0x3d4a89de]
+    let manager: [u64; 1] = [0]
+    if Win.create(cls, 0, 4, iid, mut manager) < 0 { return false }
+    defer { release(manager[0]) }
+    if !launch { return true }
+    let app = std.sys.utf8_to_utf16_nul("OpenAI.Codex_2p2nqsd0c76g0!Skydive")
+    let pid: [u32; 1] = [0]
+    interactive() && Win.launch(method(manager[0], 3), manager[0], app, 0, 0, mut pid) >= 0
+}

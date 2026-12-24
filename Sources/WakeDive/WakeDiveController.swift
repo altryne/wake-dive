@@ -445,7 +445,6 @@ public final class WakeDiveController: ObservableObject {
     }
 
     private func loadEngineIfNeeded() {
-        let dylibURL = MicroWakeWordEngine.resolveDefaultDylibURL()
         guard let manifestURL = MicroWakeWordEngine.resolveDefaultManifestURL(customPath: settings.config.customModelJSONPath) else {
             engine = nil
             modelSummary = "Missing wake word model"
@@ -456,7 +455,7 @@ public final class WakeDiveController: ObservableObject {
             return
         }
         do {
-            let eng = try MicroWakeWordEngine(manifestURL: manifestURL, dylibURL: dylibURL, numThreads: 1)
+            let eng = try MicroWakeWordEngine(manifestURL: manifestURL)
             let bytes = (try? FileManager.default.attributesOfItem(atPath: eng.modelURL.path)[.size] as? Int) ?? 0
             capture.processingQueue.sync {
                 self.engine = eng
@@ -465,9 +464,9 @@ public final class WakeDiveController: ObservableObject {
             self.loadedModelPath = manifestURL.path
             self.targetWakePhrase = eng.manifest.wakeWord
             self.modelDefaultCutoff = eng.defaultCutoff
-            let tag = eng.usingNativeNEON ? "NEON" : "TFLite"
+            let tag = "Blood"
             self.modelSummary = String(format: "%@ · %d KB INT8 (%@)", eng.manifest.wakeWord, max(1, bytes / 1024), tag)
-            WakeDiveLog.write("Loaded model: \(eng.manifest.wakeWord) (\(eng.modelURL.lastPathComponent), \(bytes) B, backend=\(eng.backendName), stride=\(eng.info.stride), win=\(eng.slidingWindowSize), cutoff=\(eng.defaultCutoff))")
+            WakeDiveLog.write("Loaded model: \(eng.manifest.wakeWord) (\(eng.modelURL.lastPathComponent), \(bytes) B, backend=\(eng.backendName), stride=\(eng.stride), win=\(eng.slidingWindowSize), cutoff=\(eng.defaultCutoff))")
         } catch {
             engine = nil
             modelSummary = "Load error"
@@ -738,7 +737,7 @@ public final class WakeDiveController: ObservableObject {
         if triggered {
             engine.reset(keepFrontendWarm: true)
             let shouldVerify = cfg.verifyWithOnDeviceSpeech
-            let chunkDb = keepHistory ? Self.computePeakRmsDb(history: snapshotHistoryOnWorkerQueue(maxSamples: 19_200)) : Self.computeRmsDb(samples)
+            let chunkDb = keepHistory ? PeerElection.peakRmsDb(snapshotHistoryOnWorkerQueue(maxSamples: 19_200)) : Self.computeRmsDb(samples)
             DispatchQueue.main.async { [weak self] in
                 guard let self, Date() >= self.cooldownUntil, !self.isTriggerInFlight, !self.isVerifyingInFlight else { return }
                 self.handleStage1Detection(probability: maxProb, shouldVerify: shouldVerify, peakRmsDb: chunkDb)
@@ -783,25 +782,6 @@ public final class WakeDiveController: ObservableObject {
         return out
     }
 
-    private static func computePeakRmsDb(history: [Int16]) -> Float {
-        guard !history.isEmpty else { return -90 }
-        let win = 1600 // 100 ms windows
-        var best: Float = -90
-        var i = 0
-        while i < history.count {
-            let end = min(history.count, i + win)
-            var sumSq: Double = 0
-            for j in i..<end {
-                let v = Double(history[j]) / 32768.0
-                sumSq += v * v
-            }
-            let db = Float(20.0 * log10(max(sqrt(sumSq / Double(end - i)), 1e-6)))
-            if db > best { best = db }
-            i = end
-        }
-        return best
-    }
-
     private static func computeRmsDb(_ samples: UnsafeBufferPointer<Int16>) -> Float {
         guard samples.count > 0, let base = samples.baseAddress else { return -90 }
         var sumSq: Double = 0
@@ -815,6 +795,11 @@ public final class WakeDiveController: ObservableObject {
     private func handleStage1Detection(probability: Float, shouldVerify: Bool, peakRmsDb: Float) {
         if settings.config.pauseWhenDisplayOff && !displayMonitor.refresh(forceEmit: false).isDisplayAvailable {
             reconcile()
+            return
+        }
+        if settings.config.requireVoiceMatch && (!speakerVerifier.isEnrolled || !speakerVerifier.isModelInstalled) {
+            lastOutcome = "Set up Voice Match before waking by voice"
+            cooldownUntil = Date().addingTimeInterval(2)
             return
         }
         // Never broadcast ARMED/CLAIM over LAN if this Mac lacks Accessibility permission
@@ -841,7 +826,7 @@ public final class WakeDiveController: ObservableObject {
 
         let scoreStr = String(format: "%.3f", probability)
         let runSpeech = shouldVerify && SpeechVerifier.isAuthorized && SpeechVerifier.supportsOnDevice && stage2UnavailableReason == nil
-        let runVoice = settings.config.requireVoiceMatch && speakerVerifier.isEnrolled && speakerVerifier.isModelInstalled
+        let runVoice = settings.config.requireVoiceMatch
 
         if runSpeech || runVoice {
             isVerifyingInFlight = true
@@ -945,7 +930,8 @@ public final class WakeDiveController: ObservableObject {
                                 reject("Voice Match error", cooldown: 1.5)
                                 return
                             case .notEnrolled, .modelNotInstalled:
-                                break
+                                reject("Voice Match unavailable")
+                                return
                             }
                         }
 

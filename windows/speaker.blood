@@ -1,0 +1,107 @@
+namespace wakedive
+
+// Windows' system ONNX Runtime v17 C API. Only the pinned model can be run.
+priv fn slot(api: u64, i: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(api).read_at(i)
+}
+
+priv fn failed(api: u64, status: u64) -> bool needs { Win, std.Unsafe } {
+    if status == 0 { return false }
+    Win.ort_drop(slot(api, 93), status)
+    true
+}
+
+priv fn speaker_model(exe: str) -> Vec<u8> needs { std.sys.Fs } {
+    let file = std.path.join(std.path.parent(exe.replace("\\", "/")) ?? ".", "campplus.onnx")
+    let data = std.sys.Fs.read(file) ?? []
+    if data.len() != 29596979 { return [] }
+    let hash = std.crypto.sha256(data)
+    let expected: [u8; 32] = [0x98,0xda,0xf9,0xbc,0xf1,0xc8,0xab,0xf3,0xdb,0x37,0x4f,0xec,0x4c,0x27,0xa5,0xed,
+        0xa7,0xc5,0x87,0x05,0xbb,0x3f,0x18,0x0d,0x05,0x7b,0x08,0x5a,0x72,0xa8,0x8b,0xb5]
+    for i in 0..32 { if hash[i] != expected[i] { return [] } }
+    data
+}
+
+priv fn embedding(exe: str, samples: [i16]) -> Vec<f32> needs { Win, std.Unsafe, std.sys.Fs } {
+    if samples.len() < 4800 || samples.len() > 32000 { return [] }
+    let model = speaker_model(exe)
+    if model.is_empty() { return [] }
+    let dll = Win.library(wide("onnxruntime.dll"), 0, 0x800)
+    if dll == 0 { return [] }
+    defer { let _ = Win.unload(dll) }
+    let sym = Win.symbol(dll, c"OrtGetApiBase")
+    if sym == 0 { return [] }
+    let api = Win.ort_api(slot(Win.ort_base(sym), 0), 17)
+    if api == 0 { return [] }
+    let env: [u64; 1] = [0]
+    let opts: [u64; 1] = [0]
+    let session: [u64; 1] = [0]
+    let alloc: [u64; 1] = [0]
+    let input: [u64; 1] = [0]
+    let output: [u64; 1] = [0]
+    let ptr: [u64; 1] = [0]
+    if failed(api, Win.ort_env(slot(api, 3), 3, c"WakeDive", mut env)) { return [] }
+    defer { Win.ort_drop(slot(api, 92), env[0]) }
+    if failed(api, Win.ort_get(slot(api, 10), mut opts)) { return [] }
+    defer { Win.ort_drop(slot(api, 100), opts[0]) }
+    if failed(api, Win.ort_option(slot(api, 24), opts[0], 1)) { return [] }
+    if failed(api, Win.ort_session(slot(api, 8), env[0], model, model.len(), opts[0], mut session)) { return [] }
+    defer { Win.ort_drop(slot(api, 95), session[0]) }
+    if failed(api, Win.ort_get(slot(api, 78), mut alloc)) { return [] }
+    let frames = (samples.len() + 80) / 160
+    let features: Vec<f32> = []
+    for _ in 0..(frames * 80) { features.push(0.0) }
+    if wake.fbank(samples, 1, mut features.items.slice_mut(0, frames * 80)) != frames { return [] }
+    let shape: [i64; 3] = [1, frames.to_i64(), 80]
+    if failed(api, Win.ort_tensor(slot(api, 48), alloc[0], shape, 3, 1, mut input)) { return [] }
+    defer { Win.ort_drop(slot(api, 96), input[0]) }
+    if failed(api, Win.ort_data(slot(api, 51), input[0], mut ptr)) { return [] }
+    let values = std.ffi.MutPtr.from_raw<f32>(ptr[0])
+    for i in 0..features.len() { values.write_at(i, features[i]) }
+    let x: [u64; 1] = [c"x".as_ptr()]
+    let y: [u64; 1] = [c"embedding".as_ptr()]
+    if failed(api, Win.ort_run(slot(api, 9), session[0], 0, x, input, 1, y, 1, mut output)) { return [] }
+    defer { Win.ort_drop(slot(api, 96), output[0]) }
+    if failed(api, Win.ort_data(slot(api, 51), output[0], mut ptr)) { return [] }
+    let vector: Vec<f32> = []
+    for i in 0..512 { vector.push(std.ffi.Ptr.from_raw<f32>(ptr[0]).read_at(i)) }
+    normalized(vector)
+}
+
+priv fn normalized(vector: [f32]) -> Vec<f32> {
+    let sum: f64 = 0.0
+    for x in vector { sum += x.to_f64() * x.to_f64() }
+    if !sum.is_finite() || sum <= 1e-24 { return [] }
+    let scale = (1.0 / sum.sqrt()).to_f32()
+    let out: Vec<f32> = []
+    for x in vector { out.push(x * scale) }
+    out
+}
+
+priv fn speaker_check(exe: str) -> u8 needs { Win, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let samples: Vec<i16> = []
+    for i in 0..16000 { samples.push((i * i * 37 + i * 7919).to_i16()) }
+    let v = embedding(exe, samples)
+    if v.len() != 512 { return 5 }
+    let sim = wake.cosine(v, v)
+    std.sys.Stdio.eprintln("CAM++ dimensions=512 self-similarity=$sim")
+    if sim > 0.999 { 0 } else { 6 }
+}
+
+// Offline diagnostics. Accept raw mono PCM16 only, never load or change
+// the user's enrolled voiceprint.
+priv fn compare_samples(exe: str, a: str, b: str) -> u8 needs { Win, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let vectors: Vec<Vec<f32>> = []
+    for path in [a.clone(), b.clone()] {
+        let data = std.sys.Fs.read(path) ?? []
+        if data.len() < 9600 || data.len() > 64000 || data.len() % 2 != 0 { return 2 }
+        let clip: Vec<i16> = []
+        remember(mut clip, data)
+        let sample = embedding(exe, trim_voice(clip))
+        if sample.len() != 512 { return 2 }
+        vectors.push(sample)
+    }
+    let score = wake.cosine(vectors[0], vectors[1])
+    std.sys.Stdio.eprintln("Voice Match score=$score")
+    if wake.matches(score, 0.34) == 1 { 0 } else { 1 }
+}

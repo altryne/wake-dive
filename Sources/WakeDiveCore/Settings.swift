@@ -1,3 +1,4 @@
+import BloodWake
 import AppKit
 import Combine
 import CoreGraphics
@@ -142,7 +143,7 @@ public struct WakeDiveConfig: Codable, Equatable {
         self.verifyWithOnDeviceSpeech = try c.decodeIfPresent(Bool.self, forKey: .verifyWithOnDeviceSpeech) ?? true
         self.requireVoiceMatch = try c.decodeIfPresent(Bool.self, forKey: .requireVoiceMatch) ?? true
         let rawVoiceThr = try c.decodeIfPresent(Float.self, forKey: .voiceMatchThreshold) ?? 0.34
-        self.voiceMatchThreshold = min(0.75, max(0.15, rawVoiceThr))
+        self.voiceMatchThreshold = wd_voice_cutoff(rawVoiceThr)
         self.energyGateEnabled = try c.decodeIfPresent(Bool.self, forKey: .energyGateEnabled) ?? false
         self.energyGateFloorDb = try c.decodeIfPresent(Float.self, forKey: .energyGateFloorDb) ?? -58.0
         self.energyGateMarginDb = try c.decodeIfPresent(Float.self, forKey: .energyGateMarginDb) ?? 4.5

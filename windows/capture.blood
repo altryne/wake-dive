@@ -1,0 +1,172 @@
+namespace wakedive
+
+// WAVEFORMATEX as nine little-endian words, mono PCM16 at 16 kHz.
+priv const FORMAT: [u16; 9] = [1, 1, 16000, 0, 32000, 0, 2, 16, 0]
+priv const HEADER: u64 = 48
+priv const AUDIO: u64 = 2560
+priv const STRIDE: u64 = 2608
+priv const QUEUE: u64 = 4
+
+@derive(Copy)
+priv struct Capture {
+    mic: u64
+    event: u64
+    block: u64
+    prepared: u64
+    head: u64
+}
+
+priv fn probe() -> bool needs { std.Unsafe, Win, std.sys.Stdio } {
+    let unused: [u64; 1] = [0]
+    if Win.open(mut unused, std.u32.MAX, FORMAT, 0, 0, 1) != 0 {
+        std.sys.Stdio.eprintln("No compatible Windows recording device.")
+        return false
+    }
+    if !skydive(false) {
+        std.sys.Stdio.eprintln("Windows app activation manager unavailable.")
+        return false
+    }
+    std.sys.Stdio.eprintln("Ready. Model, 16 kHz mono format and app activation manager checked. No audio recorded.")
+    true
+}
+
+priv fn setup_header(addr: u64) needs { std.Unsafe } {
+    // WAVEHDR.lpData at +0, dwBufferLength at +8, remaining fields zero.
+    std.ffi.MutPtr.from_raw<u64>(addr).write(addr + HEADER)
+    std.ffi.MutPtr.from_raw<u32>(addr + 8).write(AUDIO.to_u32())
+}
+
+priv fn start(mut cap: Capture, device: u32) -> bool needs { std.Unsafe, Win } {
+    cap.event = Win.event(.None, 0, 0, .None)
+    if cap.event == 0 { return false }
+    cap.block = Win.alloc(64, STRIDE * QUEUE)
+    if cap.block == 0 { return false }
+    let handle: [u64; 1] = [0]
+    if Win.open(mut handle, device, FORMAT, cap.event, 0, 0x50000) != 0 { return false }
+    cap.mic = handle[0]
+    for i in 0..QUEUE {
+        let hdr = cap.block + i * STRIDE
+        setup_header(hdr)
+        if Win.prepare(cap.mic, hdr, HEADER.to_u32()) != 0 { return false }
+        cap.prepared += 1
+        if Win.enqueue(cap.mic, hdr, HEADER.to_u32()) != 0 { return false }
+    }
+    Win.start(cap.mic) == 0
+}
+
+priv fn stop(cap: Capture) -> bool needs { Win, std.Unsafe } {
+    if cap.mic != 0 {
+        // Never free memory still owned by the driver. On a driver error the
+        // caller exits immediately and skips activation.
+        if Win.reset(cap.mic) != 0 { return false }
+        for i in 0..cap.prepared {
+            if Win.unprepare(cap.mic, cap.block + i * STRIDE, HEADER.to_u32()) != 0 { return false }
+        }
+        if Win.finish(cap.mic) != 0 { return false }
+    }
+    if cap.block != 0 {
+        let storage = std.ffi.MutPtr.from_raw<u64>(cap.block)
+        for i in 0..(QUEUE * STRIDE / 8) { storage.write_at(i, 0) }
+        let _ = Win.free(cap.block)
+    }
+    if cap.event != 0 { let _ = Win.close(cap.event) }
+    true
+}
+
+priv fn copy_audio(hdr: u64, mut audio: Vec<u8>) -> bool needs { std.Unsafe } {
+    if std.ffi.Ptr.from_raw<u32>(hdr + 12).read() != AUDIO.to_u32() { return false }
+    let data = std.ffi.Ptr.from_raw<u8>(hdr + HEADER)
+    for i in 0..AUDIO { audio[i] = data.read_at(i) }
+    true
+}
+
+priv fn read_audio(mut cap: Capture, mut audio: Vec<u8>) -> bool needs { std.Unsafe, Win } {
+    let hdr = cap.block + cap.head * STRIDE
+    // The event can cover several completions. Always check WHDR_DONE first.
+    while (std.ffi.Ptr.from_raw<u32>(hdr + 24).read() & 1) == 0 {
+        if Win.wait(cap.event, 2000) != 0 { return false }
+    }
+    if !interactive() || !copy_audio(hdr, mut audio) { return false }
+    cap.head = (cap.head + 1) % QUEUE
+    Win.enqueue(cap.mic, hdr, HEADER.to_u32()) == 0
+}
+
+priv fn listen(mut engine: wake.Engine) -> u8 needs { std.Unsafe, Win, std.sys.Stdio, std.sys.Signals } {
+    let watcher = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Cannot register the console stop handler.")
+            return 2
+        }
+    }
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    let cap = Capture { mic: 0, event: 0, block: 0, prepared: 0, head: 0 }
+    let audio: Vec<u8> = Vec.with_capacity(AUDIO)
+    for _ in 0..AUDIO { audio.push(0) }
+    if !start(mut cap, DEFAULT_INPUT) {
+        let _ = stop(cap)
+        std.sys.Stdio.eprintln("Cannot start capture. Check Windows microphone access.")
+        return 2
+    }
+    std.sys.Stdio.eprintln("Listening locally for Hey Skydive. Ctrl+C stops. One wake then exit.")
+    let hit = false
+    let cancelled = false
+    while read_audio(mut cap, mut audio) {
+        if (std.sys.Signals.try_recv(watcher) ?? .Some(.Int)).is_some() {
+            cancelled = true
+            break
+        }
+        if wake.process(mut engine, audio, 0.96, true).triggered {
+            hit = true
+            break
+        }
+    }
+    let released = stop(cap)
+    std.mem.volatile_zero(mut audio)
+    wake.reset(mut engine, false)
+    if released && cancelled { return 0 }
+    if !hit || !released {
+        std.sys.Stdio.eprintln("Capture stopped. Check the desktop and default microphone.")
+        return 2
+    }
+    std.sys.Stdio.eprintln("Hey Skydive detected. Microphone released.")
+    0
+}
+
+test "driver storage is stable, rejects short buffers and preserves PCM bytes" {
+    provide { std.Unsafe } {
+        provide { Win } {
+            let block = Win.alloc(64, STRIDE * QUEUE)
+            assert block != 0
+            defer { let _ = Win.free(block) }
+            let audio: Vec<u8> = []
+            for _ in 0..AUDIO { audio.push(0) }
+            for i in 0..QUEUE {
+                let hdr = block + i * STRIDE
+                setup_header(hdr)
+                assert !copy_audio(hdr, mut audio)
+                let addr = std.ffi.Ptr.from_raw<u64>(hdr).read()
+                assert addr == hdr + HEADER
+                std.ffi.MutPtr.from_raw<u32>(hdr + 12).write(AUDIO.to_u32())
+                std.ffi.MutPtr.from_raw<u8>(addr).write_at(AUDIO - 1, (i + 1).to_u8())
+                assert copy_audio(hdr, mut audio)
+                assert audio[AUDIO - 1] == (i + 1).to_u8()
+            }
+        }
+    }
+}
+
+test "event and interruption setup can shut down without a microphone" {
+    provide { std.Unsafe } {
+        provide { Win, std.sys.Host } {
+            let watcher = std.sys.Signals.open([.Int, .Term])?
+            let _ = std.sys.Signals.try_recv(watcher) ?? .None
+            std.sys.Signals.close(move watcher)?
+            let event = Win.event(.None, 0, 0, .None)
+            assert event != 0
+            assert Win.wait(event, 0) == 258
+            let cap = Capture { mic: 0, event: event, block: Win.alloc(64, STRIDE * QUEUE), prepared: 0, head: 0 }
+            assert cap.block != 0
+            assert stop(cap)
+        }
+    }
+}

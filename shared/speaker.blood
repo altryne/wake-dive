@@ -1,0 +1,154 @@
+namespace wake
+
+// Kaldi-compatible CAM++ input. 400-sample Povey windows, 160-sample hop,
+// reflected edges, DC removal, pre-emphasis and utterance mean subtraction.
+priv fn floats(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+priv fn frame_power(mut re: Vec<f32>, mut im: Vec<f32>, cs: [f32], sn: [f32]) {
+    let j: u64 = 0
+    for i in 1..512 {
+        let bit: u64 = 256
+        while (j & bit) != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j ^= bit
+        if i < j {
+            let tmp = re[j]
+            re[j] = re[i]
+            re[i] = tmp
+        }
+    }
+    let span: u64 = 2
+    while span <= 512 {
+        let size = span / 2
+        let base: u64 = 0
+        while base < 512 {
+            for i in 0..size {
+                let k = i * (512 / span)
+                let a = base + i
+                let b = a + size
+                let r = cs[k] * re[b] - sn[k] * im[b]
+                let t = sn[k] * re[b] + cs[k] * im[b]
+                re[b] = re[a] - r
+                im[b] = im[a] - t
+                re[a] += r
+                im[a] += t
+            }
+            base += span
+        }
+        span *= 2
+    }
+    for i in 0..256 { re[i] = re[i] * re[i] + im[i] * im[i] }
+}
+
+@export("wd_fbank")
+pub fn ffi_fbank(pcm: [i16], cmn: u32, mut out: [f32]) -> u64 {
+    fbank(pcm, cmn, mut out)
+}
+
+pub fn fbank(pcm: [i16], cmn: u32, mut out: [f32]) -> u64 {
+    let frames = (pcm.len() + 80) / 160
+    if pcm.len() < 160 || out.len() < frames * 80 { return 0 }
+    let window = floats(400)
+    let cs = floats(256)
+    let sn = floats(256)
+    let bank = floats(256)
+    let low = mel(20.0)
+    let delta = (mel(8000.0) - low) / 81.0
+    for i in 0..400 {
+        window[i] = (0.5 - 0.5 * (6.283185307179586 * i.to_f32() / 399.0).cos()).pow(0.85)
+    }
+    for k in 0..256 {
+        let angle = -6.283185307179586 * k.to_f32() / 512.0
+        cs[k] = angle.cos()
+        sn[k] = angle.sin()
+        bank[k] = (mel(31.25 * k.to_f32()) - low) / delta
+    }
+    let re = floats(512)
+    let im = floats(512)
+    let sums: Vec<f64> = []
+    for _ in 0..80 { sums.push(0.0) }
+    for t in 0..frames {
+        let mean: f32 = 0.0
+        for i in 0..400 {
+            let index = (t * 160 + i).to_i64() - 120
+            let n = pcm.len().to_i64()
+            while index < 0 || index >= n {
+                index = if index < 0 { -1 - index } else { 2 * n - index - 1 }
+            }
+            re[i] = pcm[index.to_u64()].to_f32() / 32768.0
+            mean += re[i]
+        }
+        mean /= 400.0
+        let prev = re[0] - mean
+        for i in 0..400 {
+            let x = re[i] - mean
+            re[i] = (x - 0.97 * prev) * window[i]
+            prev = x
+        }
+        for i in 400..512 { re[i] = 0.0 }
+        for i in 0..512 { im[i] = 0.0 }
+        frame_power(mut re, mut im, cs, sn)
+        let base = t * 80
+        for b in 0..80 { out[base + b] = 0.0 }
+        for k in 1..256 {
+            let b = bank[k].to_u64()
+            let frac = bank[k] - b.to_f32()
+            if b > 0 && b <= 80 { out[base + b - 1] += re[k] * (1.0 - frac) }
+            if b < 80 { out[base + b] += re[k] * frac }
+        }
+        for b in 0..80 {
+            let x = std.num.max(out[base + b], std.f32.EPSILON).ln()
+            out[base + b] = x
+            sums[b] += x.to_f64()
+        }
+    }
+    if cmn != 0 {
+        for i in 0..(frames * 80) { out[i] -= (sums[i % 80] / frames.to_f64()).to_f32() }
+    }
+    frames
+}
+
+@export("wd_cosine")
+pub fn ffi_cosine(a: [f32], b: [f32]) -> f32 {
+    cosine(a, b)
+}
+
+pub fn cosine(a: [f32], b: [f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() { return 0.0 }
+    let xy: f64 = 0.0
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    for i in 0..a.len() {
+        let x = a[i].to_f64()
+        let y = b[i].to_f64()
+        xy += x * y
+        xx += x * x
+        yy += y * y
+    }
+    if xx > 1e-24 && yy > 1e-24 && xy.is_finite() { return (xy / (xx * yy).sqrt()).to_f32() }
+    0.0
+}
+
+@export("wd_match")
+pub fn ffi_matches(score: f32, cutoff: f32) -> i32 {
+    matches(score, cutoff)
+}
+
+pub fn matches(score: f32, cutoff: f32) -> i32 {
+    if score.is_finite() && cutoff >= 0.15 && cutoff <= 0.75 && score >= cutoff { 1 } else { 0 }
+}
+
+test "speaker match rejects zero, missing, wrong or nonfinite embeddings" {
+    let a: [f32; 2] = [1.0, 0.0]
+    assert matches(cosine(a, a), 0.34) == 1
+    assert matches(cosine(a, [0.0, 1.0]), 0.34) == 0
+    assert matches(cosine(a, [0.0, 0.0]), 0.34) == 0
+    assert matches(cosine(a, []), 0.34) == 0
+    assert matches(std.f32.NAN, 0.34) == 0
+}
