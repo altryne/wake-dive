@@ -5,8 +5,8 @@
 <h1 align="center">Wake Dive</h1>
 
 <p align="center">
-  <strong>Say “Hey Skydive” to start voice mode on Windows or macOS.</strong><br>
-  Wake Dive listens for the phrase locally, from the Windows system tray or the Mac menu bar.
+  <strong>A wake word for OpenAI Skydive.</strong><br>
+  Say “Hey Skydive” to start a voice conversation. If Skydive disconnects, say it again.
 </p>
 
 <p align="center">
@@ -16,45 +16,53 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555?style=flat-square" alt="License: Apache-2.0"></a>
 </p>
 
-## Wake Dive 0.5 for Windows and macOS
+Wake Dive recognizes the phrase on your computer without uploading audio. With **Voice Match** on, it also checks whether the voice sounds like yours. Once voice mode starts, Skydive handles the microphone and screen sharing.
 
-The [Blood](https://github.com/anomalyco/blood) rewrite is in [PR #1](https://github.com/altryne/wake-dive/pull/1). To try it now, check out the preview branch and follow the build instructions for your computer.
+## Get Wake Dive
+
+- **Mac** · [Download the signed Mac app](https://github.com/altryne/wake-dive/releases/download/v0.1.0/WakeDive-0.1.0-arm64.dmg) for Apple Silicon, or [see installation instructions](#install-the-mac-release).
+- **Windows** · [Build the Windows preview](#try-wake-dive-05) for x64. It runs in the system tray.
+- **Mac and PC together** · [Use version 0.5 on both](#try-wake-dive-05) so they can decide which computer should answer.
+
+## Try Wake Dive 0.5
+
+The [0.5 preview](https://github.com/altryne/wake-dive/pull/1) adds Windows support and a shared wake word engine. You’ll need to build it from source.
 
 ```sh
 git clone --branch windows-blood https://github.com/altryne/wake-dive.git
 cd wake-dive
 ```
 
-- **Windows x64** · Run `cd windows`, then [build the tray app and train Voice Match](https://github.com/altryne/wake-dive/blob/054ca05f8fd5cfb9fd0a69c431614fc738b1b596/windows/README.md#build-from-source).
-- **macOS 14+ on Apple Silicon** · [Build the menu bar app with Blood](https://github.com/altryne/wake-dive/blob/054ca05f8fd5cfb9fd0a69c431614fc738b1b596/README.md#try-wake-dive-05).
-- **Both computers in the same room?** Train your voice on each device. Enable LAN coordination on both so recent keyboard and mouse activity helps decide which computer answers. Voiceprints stay on each device.
+**Windows x64** · Run `cd windows`, then follow the [Windows build instructions](https://github.com/altryne/wake-dive/blob/7ea6113987613d5cb0aeb3321c99bf1f08840a7f/windows/README.md#build-from-source). Choose **Train my voice** and record three samples. Use **Test locally** to try the wake word before enabling **Voice + screen sharing**.
 
-On an M4 Mac mini, Blood took **35.2% less processing time** than the original C++ engine on 50 minutes of synthetic audio. [See the three optimization passes](https://github.com/altryne/wake-dive/blob/054ca05f8fd5cfb9fd0a69c431614fc738b1b596/BLOOD.md) or [check the benchmark](https://github.com/altryne/wake-dive/blob/054ca05f8fd5cfb9fd0a69c431614fc738b1b596/BENCHMARK.md).
+**macOS 14+ on Apple Silicon** · Install [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and Xcode Command Line Tools. Run `bash scripts/build_app.sh`, then `open build/WakeDive.app`. In the menu bar, choose **Set up…** under **Voice Match** to teach it your voice.
 
-[![Wake Dive rewritten in Blood. Three optimization passes brought processing time from 111.06 to 4.36 milliseconds per minute of audio on the M4.](https://raw.githubusercontent.com/altryne/wake-dive/054ca05f8fd5cfb9fd0a69c431614fc738b1b596/assets/blood-three-passes.gif)](https://github.com/altryne/wake-dive/blob/054ca05f8fd5cfb9fd0a69c431614fc738b1b596/BLOOD.md)
+### Which computer answers?
 
-## Published Mac release
+If your Mac and PC can both hear you, turn on **Coordinate across devices on LAN** on the Mac and **Coordinate on my network** on the PC. Wake Dive uses recent mouse and keyboard activity to favor the computer you’re using. They share recent activity times and sound levels over your local network. Audio and voiceprints stay on each device.
 
-The current download is **v0.1.0 for Apple Silicon**. It predates the Blood rewrite. For Windows, use the [0.5 preview](#wake-dive-05-for-windows-and-macos).
+## How fast is the wake word engine?
 
-1. Download **[WakeDive-0.1.0-arm64.dmg](https://github.com/altryne/wake-dive/releases/download/v0.1.0/WakeDive-0.1.0-arm64.dmg)** (`~2 MB`, signed and notarized by Apple). Or browse [Releases](https://github.com/altryne/wake-dive/releases/latest) for the `.zip` and SHA-256 checksums.
-2. Open the `.dmg`, drag **Wake Dive** into **Applications**, and launch it.
+The wake word model is just **60.9 KB**. The Windows and Mac apps in version 0.5 run it with the same engine, written in [Blood](https://github.com/anomalyco/blood).
 
-On first launch, macOS may request these permissions.
+On an M4 Mac mini, the Blood engine processed 50 minutes of synthetic audio in **218 ms**. The original C++ engine took **336 ms**. That’s **35.2% less processing time** in the offline test. The test measures the wake word engine alone.
 
-- **Microphone**, to hear you.
-- **Accessibility**, to open Skydive and switch it to voice. Click **Enable** and a small floating window lets you drag the Wake Dive icon straight into System Settings.
-- **Speech Recognition** (optional), for the on-device double-check.
-- **Local Network** (optional), if you use more than one Mac.
+[![Three tries to beat C++. Wake Dive went from 111.06 to 4.36 milliseconds of processing per minute of audio on the M4.](https://raw.githubusercontent.com/altryne/wake-dive/7ea6113987613d5cb0aeb3321c99bf1f08840a7f/assets/blood-three-passes.gif)](https://github.com/altryne/wake-dive/blob/7ea6113987613d5cb0aeb3321c99bf1f08840a7f/BLOOD.md)
 
-You'll see the standard orange mic indicator in the menu bar whenever Wake Dive is listening. That's macOS doing its job.
+[How we got there in three tries](https://github.com/altryne/wake-dive/blob/7ea6113987613d5cb0aeb3321c99bf1f08840a7f/BLOOD.md) · [Benchmark results and test setup](https://github.com/altryne/wake-dive/blob/7ea6113987613d5cb0aeb3321c99bf1f08840a7f/BENCHMARK.md)
+
+## Install the Mac release
+
+[Download Wake Dive 0.1.0 for Apple Silicon](https://github.com/altryne/wake-dive/releases/download/v0.1.0/WakeDive-0.1.0-arm64.dmg) (macOS 14 or later, signed and notarized). Open the disk image, drag **Wake Dive** into **Applications**, then launch it. You’ll find it in the menu bar. [ZIP and checksums](https://github.com/altryne/wake-dive/releases/tag/v0.1.0) are also available.
+
+Allow **Microphone** so Wake Dive can hear you and **Accessibility** so it can press Skydive’s voice button. macOS shows an orange dot while the microphone is in use. **Speech Recognition** adds an optional on-device check of the phrase. **Local Network** lets nearby computers coordinate.
 
 <details>
 <summary><strong>How the published Mac version works</strong></summary>
 
 ### Resource use on macOS
 
-An always-on listener has no business showing up in Activity Monitor. We trained a custom wake-word model with just `26,049` parameters, small enough to fit in L1 cache, then wrote an ARM64 NEON engine (`vdotq_s32`) to run it. Apple Accelerate (`vDSP`) handles the audio math. There's no Python, Electron, or TFLite runtime.
+The published Mac app runs a `26,049`-parameter model on an ARM64 NEON engine (`vdotq_s32`). Apple Accelerate (`vDSP`) handles the audio math. There's no Python, Electron, or TFLite runtime.
 
 | | |
 |---|---|
@@ -70,7 +78,7 @@ An always-on listener has no business showing up in Activity Monitor. We trained
 
 ### Voice Match and wake detection
 
-**Your voice only (optional).** Turn on Voice Match to reduce activations by other speakers. It can make mistakes. Click **Set up…** and record the phrase five times.
+**Voice Match (optional)** helps filter out other speakers. Click **Set up…** and record the phrase five times. It can sometimes accept another voice or a recording of yours.
 
 - It uses [3D-Speaker](https://github.com/modelscope/3D-Speaker)'s `CAM++` Core ML model (INT8 weights, FP32 compute), a one-time `6.55 MB` download from the [`models-v1`](https://github.com/altryne/wake-dive/releases/tag/models-v1) release, verified by SHA-256.
 - Matching takes `~3-6 ms` on CPU (`4.1 ms` on M4), alongside the speech check. It loads only when needed and uses `0%` CPU at idle.
