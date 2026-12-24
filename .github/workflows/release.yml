@@ -68,6 +68,18 @@ jobs:
             exit 1
           fi
 
+      - name: Build shared Blood engine
+        run: |
+          curl --fail --location --silent --show-error https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-macos-arm64.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "6e9ab48ee402bbec2d22ac5fcf414ab01d2fe5faec5a52c6204df1d299245f5a  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          bindir="$(dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood -print -quit)")"
+          echo "$bindir" >> "$GITHUB_PATH"
+          export PATH="$bindir:$PATH"
+          blood test shared --release
+          bash scripts/build_blood.sh
+
       - name: Run unit tests
         run: swift test
 
