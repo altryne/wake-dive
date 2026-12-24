@@ -18,24 +18,24 @@
 
 Wake Dive recognizes the phrase on your computer without uploading audio. With **Voice Match** on, it also checks whether the voice sounds like yours. Once voice mode starts, Skydive handles the microphone and screen sharing.
 
-## Try Wake Dive 0.5
+## Download Wake Dive 0.5.0
 
-To build version 0.5, install [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21). If you’d prefer a ready-to-run Mac app, [download version 0.1.0](#install-the-mac-release). It predates Windows support.
+| Platform | Download |
+| --- | --- |
+| Windows x64 | **[Windows ZIP](https://github.com/altryne/wake-dive/releases/download/v0.5.0/WakeDive-0.5.0-windows-x64-unsigned.zip)** (unsigned) |
+| macOS 14+ on Apple Silicon | **[Mac DMG](https://github.com/altryne/wake-dive/releases/download/v0.5.0/WakeDive-0.5.0-arm64.dmg)** or [ZIP](https://github.com/altryne/wake-dive/releases/download/v0.5.0/WakeDive-0.5.0-arm64.zip) (signed and notarized) |
+
+[Release notes and known issues](https://github.com/altryne/wake-dive/releases/tag/v0.5.0) · [SHA-256 checksums](https://github.com/altryne/wake-dive/releases/download/v0.5.0/SHA256SUMS.txt)
 
 ### Windows x64
 
-1. From `windows/`, follow the [build instructions](windows/README.md#build-from-source) and open `build/0.5.0/WakeDive.exe`.
+1. Extract the entire ZIP and open `WakeDive.exe`. Keep both model files in the same folder as the app.
 2. Click the waveform in the system tray. Choose your microphone, then **Train my voice**. Say “Hey Skydive” once. Choose **Train again** for two more samples.
-3. Choose **Test locally** and **Start listening** to try it without opening Skydive. When you’re ready, select **Voice + screen sharing** and start listening again. [Windows setup and privacy](windows/README.md) explains the administrator prompt.
+3. Choose **Test locally** and **Start listening** to try it without opening Skydive. When you’re ready, select **Voice + screen sharing** and start listening again. Approve the prompt with the account you trained. A different administrator account has its own voice profile. [More about Windows setup and privacy](windows/README.md).
 
 ### macOS 14+ on Apple Silicon
 
-Install Xcode Command Line Tools and run these commands from the repository root.
-
-```sh
-bash scripts/build_app.sh
-open build/WakeDive.app
-```
+Open the disk image, drag **Wake Dive** into **Applications**, then launch it. You’ll find it in the menu bar.
 
 Allow **Microphone** so Wake Dive can hear you and **Accessibility** so it can press Skydive’s voice button. macOS shows an orange dot while the microphone is in use. **Speech Recognition** adds an optional on-device check of the phrase. **Local Network** lets nearby computers coordinate.
 
@@ -43,7 +43,7 @@ Open Wake Dive in the menu bar and choose **Set up…** under **Voice Match**. R
 
 ### Which computer answers?
 
-If your Mac and PC can both hear you, turn on **Coordinate across devices on LAN** on the Mac and **Coordinate on my network** on the PC. Wake Dive uses recent mouse and keyboard activity to favor the computer you’re using. They share recent activity times and sound levels over your local network. Audio and voiceprints stay on each device.
+If your Mac and PC can both hear you, use a trusted local network. Turn on **Coordinate across devices on LAN** on the Mac and **Coordinate on my network** on the PC. Wake Dive uses recent mouse and keyboard activity to favor the computer you’re using. The computers share activity times and sound levels. Audio and voiceprints stay on each device. Turn off coordination on a paused or untrained device so it doesn’t prevent the other one from answering.
 
 ## Can someone else wake Skydive?
 
@@ -88,14 +88,17 @@ The [shared engine](shared/) handles wake detection, speaker features, similarit
 
 </details>
 
-## Install the Mac release
-
-[Download Wake Dive 0.1.0 for Apple Silicon](https://github.com/altryne/wake-dive/releases/download/v0.1.0/WakeDive-0.1.0-arm64.dmg) (macOS 14 or later, signed and notarized). Open the disk image, drag **Wake Dive** into **Applications**, then launch it. You’ll find it in the menu bar. [ZIP and checksums](https://github.com/altryne/wake-dive/releases/tag/v0.1.0) are also available.
-
-Follow the [Mac permissions and Voice Match steps](#macos-14-on-apple-silicon) above.
-
 <details>
-<summary><strong>Build the Mac app with Blood (signing, custom models, releases)</strong></summary>
+<summary><strong>Build Wake Dive from source</strong></summary>
+
+Install [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21). On Windows, follow the [Windows build instructions](windows/README.md#build-from-source) from the `windows/` directory.
+
+On macOS, install Xcode Command Line Tools. To try a local build without replacing the app in Applications, run these commands from the repository root.
+
+```sh
+bash scripts/build_app.sh
+open build/WakeDive.app
+```
 
 To install the 0.5 build in Applications, run the following commands. This replaces any existing copy.
 
