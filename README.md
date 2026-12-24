@@ -5,8 +5,8 @@
 <h1 align="center">Wake Dive</h1>
 
 <p align="center">
-  <strong>Say “Hey Skydive” to start voice mode on Windows or macOS.</strong><br>
-  Wake Dive listens for the phrase locally, from the Windows system tray or the Mac menu bar.
+  <strong>A wake word for OpenAI Skydive.</strong><br>
+  Say “Hey Skydive” to start a voice conversation. If Skydive disconnects, say it again.
 </p>
 
 <p align="center">
@@ -16,33 +16,59 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555?style=flat-square" alt="License: Apache-2.0"></a>
 </p>
 
-## One wake engine, two platforms
-
-We rewrote the wake engine in [Blood](https://github.com/anomalyco/blood). macOS and Windows now share the [model, voice checks and device selection](shared/). Each app keeps its native controls and microphone permissions.
-
-Our first port took 555 ms to process five minutes of audio. Three optimization passes later, it processed **50 minutes in 218 ms** on an M4 Mac mini. The original C++ engine took 336 ms on the same 50-minute test.
-
-[![Three passes took the Blood engine from 111.06 to 4.36 milliseconds per minute of audio. The final version used 35.2% less time than C++ on the M4.](assets/blood-three-passes.gif)](BLOOD.md)
-
-[Read the three-pass story](BLOOD.md) or [inspect the offline benchmark](BENCHMARK.md).
+Wake Dive recognizes the phrase on your computer without uploading audio. With **Voice Match** on, it also checks whether the voice sounds like yours. Once voice mode starts, Skydive handles the microphone and screen sharing.
 
 ## Try Wake Dive 0.5
 
-- **Windows x64**. From `windows/`, follow the [Windows build instructions](windows/README.md#build-from-source) and open `build/0.5.0/WakeDive.exe`. Choose **Train my voice**, then **Train again** twice. Use **Test locally** before enabling **Voice + screen sharing**.
-- **Apple Silicon**. Use Blood 0.0.21 and run `bash scripts/build_app.sh`. For Swift tests, run `bash scripts/build_blood.sh` before `swift test`. Use `blood test shared --release` for cross-platform tests from the repository root.
-- **Multiple devices**. Enable coordination on the same trusted LAN. WDV1 uses UDP 47891, recent input activity, the loudest 100 ms window and a device ID tie-breaker. No audio or voiceprints are sent between devices. Profiles must be enrolled on each device.
+To build version 0.5, install [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21). If you’d prefer a ready-to-run Mac app, [download version 0.1.0](#install-the-mac-release). It predates Windows support.
 
-## Voice Match
+### Windows x64
 
-Set up Voice Match on each device, or explicitly turn it off to allow nearby speakers to wake the app. A voiceprint can yield false accepts and false rejections, including on replayed speech. It cannot authenticate a user. Both platforms use the same wake weights, speaker feature extraction and similarity rules. Windows executes CAM++ through the system ONNX Runtime. Mac uses Core ML.
+1. From `windows/`, follow the [build instructions](windows/README.md#build-from-source) and open `build/0.5.0/WakeDive.exe`.
+2. Click the waveform in the system tray. Choose your microphone, then **Train my voice**. Say “Hey Skydive” once. Choose **Train again** for two more samples.
+3. Choose **Test locally** and **Start listening** to try it without opening Skydive. When you’re ready, select **Voice + screen sharing** and start listening again. [Windows setup and privacy](windows/README.md) explains the administrator prompt.
 
-### Windows system tray
+### macOS 14+ on Apple Silicon
 
-Choose your microphone from the tray panel. **Require Voice Match** is on by default. Save three samples to enable automatic activation. [Windows setup and privacy](windows/README.md) covers local testing, the administrator prompt and screen sharing.
+Install Xcode Command Line Tools and run these commands from the repository root.
 
-### Mac menu bar
+```sh
+bash scripts/build_app.sh
+open build/WakeDive.app
+```
 
-- It uses [3D-Speaker](https://github.com/modelscope/3D-Speaker)'s `CAM++` Core ML model (INT8 weights, FP32 compute), a one-time `6.55 MB` download from the [`models-v1`](https://github.com/altryne/wake-dive/releases/tag/models-v1) release, verified by SHA-256.
+Allow **Microphone** so Wake Dive can hear you and **Accessibility** so it can press Skydive’s voice button. macOS shows an orange dot while the microphone is in use. **Speech Recognition** adds an optional on-device check of the phrase. **Local Network** lets nearby computers coordinate.
+
+Open Wake Dive in the menu bar and choose **Set up…** under **Voice Match**. Record “Hey Skydive” five times at your usual distance from the microphone.
+
+### Which computer answers?
+
+If your Mac and PC can both hear you, turn on **Coordinate across devices on LAN** on the Mac and **Coordinate on my network** on the PC. Wake Dive uses recent mouse and keyboard activity to favor the computer you’re using. They share recent activity times and sound levels over your local network. Audio and voiceprints stay on each device.
+
+## Can someone else wake Skydive?
+
+With **Voice Match** off, anyone within earshot can say the wake word. With it on, Wake Dive checks each voice against the samples you recorded on that computer. Train it separately on each device. It can miss your voice or accept another speaker or a recording of you.
+
+Windows enables **Require Voice Match** by default. Automatic activation waits until you’ve saved three samples. Windows runs the speaker model with ONNX Runtime. macOS uses Core ML.
+
+## How fast is the wake word engine?
+
+The wake word model is just **60.9 KB**. The Windows and Mac apps in version 0.5 run it with the same engine, written in [Blood](https://github.com/anomalyco/blood).
+
+On an M4 Mac mini, the Blood engine processed 50 minutes of synthetic audio in **218 ms**. The original C++ engine took **336 ms**. That’s **35.2% less processing time** in the offline test. The test measures the wake word engine alone.
+
+[![Three tries to beat C++. Wake Dive went from 111.06 to 4.36 milliseconds of processing per minute of audio on the M4.](assets/blood-three-passes.gif)](BLOOD.md)
+
+[How we got there in three tries](BLOOD.md) · [Benchmark results and test setup](BENCHMARK.md)
+
+<details>
+<summary><strong>How the two apps choose a device and check your voice</strong></summary>
+
+The [shared engine](shared/) handles wake detection, speaker features, similarity scoring and device selection. On a trusted network, the apps exchange WDV1 packets on UDP port 47891. The selection uses recent input, the loudest 100 ms of audio and a device ID to break ties. Packet loss can cause both computers to answer.
+
+### Voice Match on Mac
+
+- Voice Match uses [3D-Speaker](https://github.com/modelscope/3D-Speaker)'s `CAM++` Core ML model (INT8 weights, FP32 compute), a one-time `6.55 MB` download from the [`models-v1`](https://github.com/altryne/wake-dive/releases/tag/models-v1) release, verified by SHA-256.
 - Matching takes `~3-6 ms` on CPU (`4.1 ms` on M4), alongside the speech check. It loads only when needed and uses `0%` CPU at idle.
 - If the voice doesn't match, nothing opens. Your voiceprint stays in `~/Library/Application Support/WakeDive/voiceprint.json`, readable only by your user (`0600`).
 
@@ -52,8 +78,6 @@ Choose your microphone from the tray panel. **Require Voice Match** is on by def
 
 **Closed when you're away.** The mic shuts off completely (`0%` audio CPU) when your Mac sleeps, or when the display is off, locked, or switched away.
 
-**Local detection.** Wake Dive never uploads your audio. Skydive handles microphone and screen sharing after activation.
-
 ### How the Mac app stays out of your way
 
 - **Plays nice with other apps.** The mic closes while Skydive talks or another app is recording. Dictation apps like Hex that keep the mic warm get a one-click **Ignore**, and Codex's `com.openai.codex.system-audio-spectrum` is ignored automatically.
@@ -62,34 +86,25 @@ Choose your microphone from the tray panel. **Require Voice Match** is on by def
 - **Can skip silence.** An optional gate keeps a `0.85 s` pre-roll so your first syllable survives. It's off by default because listening is already so cheap.
 - **Has almost no UI.** No Dock icon, no idle timers. The level meter only updates while the popover is open.
 
-## Previous published Mac release
+</details>
 
-The download below predates the Blood port. Build from this branch for the shared engine.
+## Install the Mac release
 
-Requires **macOS 14.0+ on Apple Silicon**.
+[Download Wake Dive 0.1.0 for Apple Silicon](https://github.com/altryne/wake-dive/releases/download/v0.1.0/WakeDive-0.1.0-arm64.dmg) (macOS 14 or later, signed and notarized). Open the disk image, drag **Wake Dive** into **Applications**, then launch it. You’ll find it in the menu bar. [ZIP and checksums](https://github.com/altryne/wake-dive/releases/tag/v0.1.0) are also available.
 
-1. Download **[WakeDive-0.1.0-arm64.dmg](https://github.com/altryne/wake-dive/releases/download/v0.1.0/WakeDive-0.1.0-arm64.dmg)** (`~2 MB`, signed and notarized by Apple). Or browse [Releases](https://github.com/altryne/wake-dive/releases/latest) for the `.zip` and SHA-256 checksums.
-2. Open the `.dmg`, drag **Wake Dive** into **Applications**, and launch it.
-
-On first launch, macOS may request these permissions.
-
-- **Microphone**, to hear you.
-- **Accessibility**, to open Skydive and switch it to voice. Click **Enable** and a small floating window lets you drag the Wake Dive icon straight into System Settings.
-- **Speech Recognition** (optional), for the on-device double-check.
-- **Local Network** (optional), for coordination with other devices.
-
-You'll see the standard orange mic indicator in the menu bar whenever Wake Dive is listening. That's macOS doing its job.
+Follow the [Mac permissions and Voice Match steps](#macos-14-on-apple-silicon) above.
 
 <details>
 <summary><strong>Build the Mac app with Blood (signing, custom models, releases)</strong></summary>
 
-Install Blood 0.0.21 and Xcode Command Line Tools (`swift`). From this checkout, run the following commands.
+To install the 0.5 build in Applications, run the following commands. This replaces any existing copy.
 
 ```bash
 ./scripts/build_app.sh --install
 open /Applications/WakeDive.app
 ```
 
+- To run the shared tests, use `blood test shared --release`. For Swift tests, run `bash scripts/build_blood.sh` before `swift test`.
 - To keep the existing Accessibility grant, use the same signing identity as your installed copy. Set `CODESIGN_ID` and `CODESIGN_KEYCHAIN` before building.
 - If you installed Blood through a symlink, set `BLOOD_ROOT` to the directory containing its license notices.
 - This backend currently supports the original Hey Skydive weights only. Different weights require a matching model reader and tests.
