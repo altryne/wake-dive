@@ -114,12 +114,15 @@ priv fn inputs() -> Vec<Input> needs { UI } {
 }
 
 priv fn input_id(p: Preferences, list: [Input]) -> Option<u32> {
-    if p.input.is_empty() && p.endpoint.is_empty() { return .Some(DEFAULT_INPUT) }
+    // Even one matching name could be a replacement for a disconnected mic.
+    if p.endpoint.is_empty() {
+        if p.input.is_empty() { return .Some(DEFAULT_INPUT) }
+        return .None
+    }
     let found: Option<u32> = .None
     for i in 0..list.len() {
-        let matches = if p.endpoint.is_empty() { p.input == list[i].name } else { p.endpoint == list[i].endpoint }
-        if matches {
-            if found.is_some() || list[i].endpoint.is_empty() { return .None }
+        if p.endpoint == list[i].endpoint {
+            if found.is_some() { return .None }
             found = .Some(i.to_u32())
         }
     }
@@ -249,6 +252,9 @@ test "duplicate microphone names require a selection and survive endpoint reorde
     let b = Input { name: "USB", endpoint: "recording-two" }
     let p = decode_settings([2, 96, 0, 0, 1, 34, 0, 30, 85, 83, 66, 0])
     assert p.input == "USB"
+    assert input_id(p, [b.clone()]).is_none()
+    assert input_id(decode_settings(encode_settings(p)), [b.clone()]).is_none()
+    assert (input_id(defaults(), [b.clone()]) ?? 99) == DEFAULT_INPUT
     assert input_id(p, [a.clone(), b.clone()]).is_none()
     assert input_label([a.clone(), b.clone()], 0) != input_label([a.clone(), b.clone()], 1)
     p.endpoint = b.endpoint.clone()

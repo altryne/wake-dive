@@ -30,7 +30,7 @@ Wake Dive recognizes the phrase on your computer without uploading audio. With *
 ### Windows x64
 
 1. Extract the entire ZIP and open `WakeDive.exe`. Keep both model files in the same folder as the app.
-2. Click the waveform in the system tray. Choose your microphone, then **Train my voice**. Say “Hey Skydive” once. Choose **Train again** for two more samples.
+2. Click the waveform in the system tray. If you chose a specific microphone before 0.5.1, select it again once. For first-time setup, choose **Train my voice**. Say “Hey Skydive” once. Choose **Train again** for two more samples.
 3. Choose **Test locally** and **Start listening** to try it without opening Skydive. When you’re ready, select **Voice + screen sharing** and start listening again. Approve the prompt with the account you trained. If Windows requires a different account, Wake Dive stays paused. You can still choose **Open Skydive only**. [More about Windows setup and privacy](windows/README.md).
 
 ### macOS 14+ on Apple Silicon

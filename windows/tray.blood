@@ -221,15 +221,6 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
         if !lan_check(h) { return 19 }
         return ui_check(h, p)
     }
-    // Upgrade only unambiguous legacy names. Never guess between two devices.
-    if p.endpoint.is_empty() && !p.input.is_empty() {
-        if input_id(p, list) is .Some(id) {
-            if id != DEFAULT_INPUT {
-                p.endpoint = list[id.to_u64()].endpoint.clone()
-                let _ = save_preferences(p)
-            }
-        }
-    }
     let v = profile()
     show_profile(h, v)
     let lan = new_lan()
@@ -335,6 +326,11 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
                 display(mut a, "Paused  ·  Microphone off")
             } else if (id == 101 || id == 102) && !a.connecting {
                 let manual = id == 102
+                if !manual && !p.input.is_empty() && p.endpoint.is_empty() {
+                    display(mut a, "Select your microphone again after upgrading.")
+                    show_panel(h)
+                    continue
+                }
                 if !manual && p.mode != 2 && p.match_voice && v.count < 3 {
                     display(mut a, "Train your voice first. Three samples required.")
                     show_panel(h)

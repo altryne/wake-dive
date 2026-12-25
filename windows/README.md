@@ -30,7 +30,7 @@ For a one-shot check, quit any running copy and launch `WakeDive.exe test-local`
 - The app starts paused. Click **Pause listening** before changing devices or enrollment. The meter shows live input while listening. The listener waits when another app is recording or the desktop is locked.
 - **Resume when the mic is free** enables automatic rearming. Otherwise a successful wake leaves Wake Dive paused. **Start paused at sign-in** adds a current-user Run entry.
 - Voice mode uses a standard Windows administrator prompt to match Skydive on this PC. The elevated instance stays elevated until quit. Wake Dive checks the installed package, executable, foreground window and mic state before sending Ctrl+D once. Avoid changing focus during that handoff. Microphone ownership confirms capture only.
-- If two inputs share a name, choose the one with the matching endpoint suffix. Older ambiguous selections need to be chosen again. On small displays, scroll the panel to reach the bottom controls.
+- If two inputs share a name, choose the one with the matching endpoint suffix. If you chose a specific microphone before 0.5.1, select it again once after upgrading. Windows default needs no changes. On small displays, scroll the panel to reach the bottom controls.
 
 ## Build from source
 
