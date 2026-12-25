@@ -34,8 +34,8 @@ Use Blood 0.0.21, Visual Studio Build Tools, and the Windows SDK on x64 Windows.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
-.\build\0.5.0\WakeDive-cli.exe probe
-.\build\0.5.0\WakeDive-cli.exe speaker-check
+.\build\0.5.1\WakeDive-cli.exe probe
+.\build\0.5.1\WakeDive-cli.exe speaker-check
 ```
 
 The build checks native controls and tray callbacks, a loopback UDP probe, a synthetic numerical model input and Blood tests without recording. The CLI also supports detect, score FILE.pcm and compare A.pcm B.pcm for raw mono 16 kHz signed PCM16. Compare uses 0.3 to 2 second clips. It neither reads nor writes your enrolled profile.

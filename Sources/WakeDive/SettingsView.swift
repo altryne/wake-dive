@@ -7,6 +7,22 @@ struct SettingsView: View {
     @ObservedObject var controller: WakeDiveController
     @ObservedObject var settings: SettingsStore
     @State private var showAdvanced = false
+    @State private var pairingStatus = PeerPairing.configured ? "Key saved" : "Pair to coordinate"
+
+    private func pair(create: Bool) {
+        let board = NSPasteboard.general
+        let code = create ? PeerPairing.newCode() : (board.string(forType: .string) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard PeerPairing.save(code) else {
+            pairingStatus = "Key not saved"
+            return
+        }
+        controller.reloadPairing()
+        if create {
+            board.clearContents()
+            board.setString(code, forType: .string)
+        }
+        pairingStatus = create ? "Key copied" : "Key saved"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -308,6 +324,12 @@ struct SettingsView: View {
             Toggle("Pause when display is off or locked", isOn: $settings.config.pauseWhenDisplayOff)
             Toggle("Coordinate across devices on LAN", isOn: $settings.config.coordinateAcrossMacs)
             if settings.config.coordinateAcrossMacs {
+                HStack {
+                    Button("New key") { pair(create: true) }
+                        .help("Replace the group key and copy it. Paste it on all other devices.")
+                    Button("Paste key") { pair(create: false) }
+                    Text(pairingStatus).font(.caption)
+                }
                 HStack {
                     Text("Active input window")
                         .foregroundStyle(.secondary)

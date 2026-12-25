@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="WakeDive"
 BUNDLE_ID="com.altryne.wakedive"
-VERSION="${VERSION:-0.5.0}"
+VERSION="${VERSION:-0.5.1}"
 OUT_DIR="$ROOT/build"
 APP_DIR="$OUT_DIR/${APP_NAME}.app"
 CODESIGN_ID="${CODESIGN_ID:--}"

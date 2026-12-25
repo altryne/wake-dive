@@ -1,6 +1,6 @@
 namespace wake
 
-// WDV1. Higher-priority armed peers get a chance to verify. A fresh
+// WDV2. Higher-priority armed peers get a chance to verify. A fresh
 // claim suppresses a wake even if its sender subsequently locks.
 @export("wd_outranks")
 pub fn ffi_outranks(my_idle: f64, my_db: f32, idle: f64, db: f32, window: f64, earlier_id: i32) -> i32 {

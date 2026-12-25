@@ -39,7 +39,7 @@ public enum PeerMessageKind: String, Codable, Equatable {
 }
 
 public struct PeerMessage: Codable, Equatable {
-    public static let protocolVersion = 1
+    public static let protocolVersion = 2
 
     public let v: Int
     public let kind: PeerMessageKind
@@ -213,7 +213,7 @@ public enum PeerElection {
 public final class PeerCoordinator: @unchecked Sendable {
     public static let multicastGroup = "239.255.77.87"
     public static let port: UInt16 = 47891
-    private static let magic = Data("WDV1".utf8)
+    private var envelope = PeerPairing.load()
     private static let maxPacketBytes = 512
     private static let deviceIDKey = "com.altryne.wakedive.deviceID"
 
@@ -232,6 +232,8 @@ public final class PeerCoordinator: @unchecked Sendable {
     private var waiters: [(UUID, () -> Void)] = []
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+
+    public var paired: Bool { queue.sync { envelope != nil } }
 
     public var hasRecentlyClaimed: Bool {
         queue.sync { CFAbsoluteTimeGetCurrent() - lastClaimSentAt <= 6.0 }
@@ -252,6 +254,16 @@ public final class PeerCoordinator: @unchecked Sendable {
 
     deinit {
         stop()
+    }
+
+    public func reloadPairing() {
+        queue.sync {
+            envelope = PeerPairing.load()
+            peers.removeAll()
+            lastSeqByPeer.removeAll()
+            lastClaimSentAt = -.infinity
+            if started && sockFD < 0 { openSocketLocked() }
+        }
     }
 
     public func start() {
@@ -494,6 +506,7 @@ public final class PeerCoordinator: @unchecked Sendable {
     // MARK: - POSIX UDP socket (multicast + private-LAN broadcast)
 
     private func openSocketLocked() {
+        guard envelope != nil else { return }
         guard sockFD < 0 else { return }
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return }
@@ -596,15 +609,13 @@ public final class PeerCoordinator: @unchecked Sendable {
             seq: seq,
             idleSeconds: safeIdle,
             peakRmsDb: safePeak,
-            displayAvailable: st?.displayAvailable ?? true,
+            displayAvailable: st?.displayAvailable ?? false,
             skydiveListening: st?.skydiveListening ?? false,
             recentlyClaimed: (kind == .claim) || (st?.recentlyClaimed ?? false) || (CFAbsoluteTimeGetCurrent() - lastClaimSentAt <= 6.0),
             currentlyVerifying: verifyingOverride ?? st?.currentlyVerifying ?? false
         )
         guard let body = try? encoder.encode(msg) else { return }
-        var packet = Data(capacity: Self.magic.count + body.count)
-        packet.append(Self.magic)
-        packet.append(body)
+        guard let packet = envelope?.seal(body, now: UInt64(Date().timeIntervalSince1970)) else { return }
         guard packet.count <= Self.maxPacketBytes else { return }
 
         if let dest = unicastTo {
@@ -656,12 +667,12 @@ public final class PeerCoordinator: @unchecked Sendable {
                 }
             }
             if n <= 0 { break }
-            guard n > Self.magic.count, n <= Self.maxPacketBytes else { continue }
+            guard n > 44, n <= Self.maxPacketBytes else { continue }
             guard Self.isPrivateIPv4(srcAddr.sin_addr) else { continue }
 
             let data = Data(bytes: buf, count: n)
-            guard data.prefix(Self.magic.count) == Self.magic else { continue }
-            guard let msg = try? decoder.decode(PeerMessage.self, from: data.dropFirst(Self.magic.count)) else { continue }
+            guard let body = envelope?.open(data, now: UInt64(Date().timeIntervalSince1970)),
+                  let msg = try? decoder.decode(PeerMessage.self, from: body) else { continue }
             guard msg.v == PeerMessage.protocolVersion,
                   !msg.deviceID.isEmpty,
                   msg.deviceID != deviceID,

@@ -1,7 +1,7 @@
 # Run from Windows PowerShell. All audio is synthetic and stays in build/.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Speech
-$app = Join-Path $PSScriptRoot 'build\0.5.0\WakeDive-cli.exe'
+$app = Join-Path $PSScriptRoot 'build\0.5.1\WakeDive-cli.exe'
 $clip = Join-Path $PSScriptRoot ("build\test-" + [guid]::NewGuid() + ".pcm")
 $format = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000,
     [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen,

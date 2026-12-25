@@ -18,7 +18,7 @@ try {
     if ((Get-FileHash $model).Hash -ne '8785c43b84504db8444e8c79ad035d94fd16240daae692d21307ffeaaa463276') {
         throw 'Expected the original Hey Skydive model.'
     }
-    $output = 'build/0.5.0'
+    $output = 'build/0.5.1'
     New-Item -ItemType Directory -Force $output | Out-Null
     $speaker = Join-Path $output 'campplus.onnx'
     $digest = '98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5'
@@ -36,15 +36,15 @@ try {
     if ($LASTEXITCODE) { throw 'Blood lint failed.' }
     blood test --release
     if ($LASTEXITCODE) { throw 'Blood tests failed.' }
-    blood build wakedive.main --release -o windows/build/0.5.0/WakeDive-cli.exe
+    blood build wakedive.main --release -o windows/build/0.5.1/WakeDive-cli.exe
     Set-Location $PSScriptRoot
     if ($LASTEXITCODE) { throw 'Blood build failed.' }
     # Keep the console target for scripted tests. Use the same Blood entry point
     # with the Windows GUI subsystem for the app, including elevated launches.
-    Copy-Item build/0.5.0/WakeDive-cli.exe build/0.5.0/WakeDive.exe -Force
-    editbin.exe /nologo /subsystem:windows build/0.5.0/WakeDive.exe
+    Copy-Item build/0.5.1/WakeDive-cli.exe build/0.5.1/WakeDive.exe -Force
+    editbin.exe /nologo /subsystem:windows build/0.5.1/WakeDive.exe
     if ($LASTEXITCODE) { throw 'Could not select the Windows subsystem.' }
-    mt.exe -nologo -manifest WakeDive.manifest '-outputresource:build/0.5.0/WakeDive.exe;#1'
+    mt.exe -nologo -manifest WakeDive.manifest '-outputresource:build/0.5.1/WakeDive.exe;#1'
     if ($LASTEXITCODE) { throw 'Could not enable native Windows controls.' }
     Copy-Item $model $output
     $check = Start-Process -FilePath "$output/WakeDive.exe" -ArgumentList 'ui-check' -WindowStyle Hidden -PassThru

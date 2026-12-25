@@ -1,5 +1,5 @@
 Package {
     name: "wake"
-    version: "0.5.0"
+    version: "0.5.1"
     ffi: Ffi { symbols: ["wd_*", "@indirect"] }
 }

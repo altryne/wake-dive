@@ -1,6 +1,6 @@
 Package {
     name: "wakedive"
-    version: "0.5.0"
+    version: "0.5.1"
     deps: [Dep { name: "wake", allow_ffi: true }]
     entry: "wakedive.main"
     ffi: Ffi {

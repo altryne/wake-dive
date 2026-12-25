@@ -62,7 +62,9 @@ public final class WakeDiveController: ObservableObject {
     public let settings: SettingsStore
     public let meter = MeterState()
 
-    @Published public private(set) var state: ListenerState = .stopped
+    @Published public private(set) var state: ListenerState = .stopped {
+        didSet { syncHotVerificationFlags() }
+    }
     @Published public private(set) var hasMicPermission: Bool = false
     @Published public private(set) var hasAccessibilityPermission: Bool = false
     @Published public private(set) var hasSpeechPermission: Bool = false
@@ -123,6 +125,8 @@ public final class WakeDiveController: ObservableObject {
     }
     private let peerFlagLock = NSLock()
     private var _peerVerifying = false
+    private var _peerEligible = false
+    public func reloadPairing() { peerCoordinator.reloadPairing() }
     private var _peerLastPeakDb: Float = -90
     private var _stage2Ready = false
     private var _voiceMatchActive = false
@@ -194,9 +198,10 @@ public final class WakeDiveController: ObservableObject {
             }
             self.peerFlagLock.lock()
             let verifying = self._peerVerifying
+            let eligible = self._peerEligible
             let peak = self._peerLastPeakDb
             self.peerFlagLock.unlock()
-            let canTrigger = self.canTriggerOnThisMac()
+            let canTrigger = eligible && self.canTriggerOnThisMac()
             return LocalPeerStatus(
                 idleSeconds: SystemIdle.secondsSinceLastInput() ?? 999_999,
                 peakRmsDb: peak,
@@ -272,6 +277,8 @@ public final class WakeDiveController: ObservableObject {
         let s2 = hasSpeechPermission && supportsOnDeviceSpeech && stage2UnavailableReason == nil
         let vm = settings.config.requireVoiceMatch && voiceSampleCount > 0 && isVoiceModelInstalled
         peerFlagLock.lock()
+        _peerEligible = PeerPairing.eligible(listening: state.isListening, training: isEnrollmentMode,
+                                             requiresVoice: settings.config.requireVoiceMatch, voiceReady: vm)
         _stage2Ready = s2
         _voiceMatchActive = vm
         peerFlagLock.unlock()
@@ -302,6 +309,7 @@ public final class WakeDiveController: ObservableObject {
         _enrollmentHandler = active ? handler : nil
         enrollmentLock.unlock()
         isEnrollmentMode = active
+        syncHotVerificationFlags()
         if active {
             pendingResumeWork?.cancel()
         } else {
@@ -948,7 +956,7 @@ public final class WakeDiveController: ObservableObject {
 
     private func coordinateAndTrigger(reason: String, peakRmsDb: Float) {
         let cfg = settings.config
-        guard cfg.coordinateAcrossMacs else {
+        guard cfg.coordinateAcrossMacs && peerCoordinator.paired else {
             isVerifyingInFlight = false
             fireTrigger(reason: reason)
             return

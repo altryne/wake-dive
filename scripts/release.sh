@@ -14,10 +14,10 @@ set -euo pipefail
 #
 # Usage:
 #   ./scripts/release.sh [version] [--publish]
-#   VERSION=0.5.0 NOTARY_PROFILE=wakedive-notary ./scripts/release.sh
+#   VERSION=0.5.1 NOTARY_PROFILE=wakedive-notary ./scripts/release.sh
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-0.5.0}"
+VERSION="${VERSION:-0.5.1}"
 PUBLISH=0
 for arg in "$@"; do
   case "$arg" in
