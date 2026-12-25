@@ -20,12 +20,18 @@ Wake Dive recognizes the phrase on your computer without uploading audio. With *
 
 ## Download Wake Dive 0.5.0
 
+> **The downloads below are version 0.5.0.** Leave network coordination off in this version. It accepts unsigned messages from the local network. The [0.5.1 fixes](https://github.com/altryne/wake-dive/pull/2), including device pairing, are available in the source on `main`.
+
 | Platform | Download |
 | --- | --- |
 | Windows x64 | **[Windows ZIP](https://github.com/altryne/wake-dive/releases/download/v0.5.0/WakeDive-0.5.0-windows-x64-unsigned.zip)** (unsigned) |
 | macOS 14+ on Apple Silicon | **[Mac DMG](https://github.com/altryne/wake-dive/releases/download/v0.5.0/WakeDive-0.5.0-arm64.dmg)** or [ZIP](https://github.com/altryne/wake-dive/releases/download/v0.5.0/WakeDive-0.5.0-arm64.zip) (signed and notarized) |
 
 [Release notes and known issues](https://github.com/altryne/wake-dive/releases/tag/v0.5.0) · [SHA-256 checksums](https://github.com/altryne/wake-dive/releases/download/v0.5.0/SHA256SUMS.txt)
+
+## Set up Wake Dive 0.5.1 from source
+
+See [build instructions](#build-from-source) below. The following setup steps apply to 0.5.1.
 
 ### Windows x64
 
@@ -94,8 +100,7 @@ The [shared engine](shared/) handles wake detection, speaker features, similarit
 
 </details>
 
-<details>
-<summary><strong>Build Wake Dive from source</strong></summary>
+## Build from source
 
 Install [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21). On Windows, follow the [Windows build instructions](windows/README.md#build-from-source) from the `windows/` directory.
 
@@ -119,8 +124,6 @@ open /Applications/WakeDive.app
 - This backend currently supports the original Hey Skydive weights only. Different weights require a matching model reader and tests.
 - `scripts/release.sh` builds a signed, notarized `.dmg` locally. Add `--publish` to upload it to GitHub Releases.
 - On macOS 27 with only Command Line Tools, `build_app.sh` handles the `MacOSX.sdk` fallback for you.
-
-</details>
 
 ## How we trained the wake word
 
