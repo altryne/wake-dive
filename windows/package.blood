@@ -5,6 +5,10 @@ Package {
     entry: "wakedive.main"
     ffi: Ffi {
         symbols: [
+            "OpenProcessToken", "GetTokenInformation", "EqualSid", "CreateEventExW", "OpenEventW", "SetEvent",
+            "waveInMessage", "SystemParametersInfoW", "SetScrollInfo", "GetScrollInfo", "ScrollWindowEx",
+            "MoveWindow", "GetWindowRect", "MapWindowPoints", "SetWindowOrgEx", "GetScrollPos", "GetClientRect", "GetSystemTimeAsFileTime",
+            "BCryptOpenAlgorithmProvider", "BCryptCloseAlgorithmProvider", "BCryptHash", "BCryptGenRandom",
             "GlobalAlloc", "GlobalFree", "CreateEventW", "WaitForSingleObject", "CloseHandle",
             "OpenInputDesktop", "CloseDesktop", "GetUserObjectInformationW", "waveInOpen",
             "waveInPrepareHeader", "waveInAddBuffer", "waveInStart", "waveInReset",
@@ -27,6 +31,6 @@ Package {
             "GetStockObject", "SetDCBrushColor", "SelectObject", "RoundRect", "SetTextColor", "SetBkColor",
             "GetDlgCtrlID", "GetWindowTextW", "DrawTextW", "SetBkMode", "DrawFocusRect"
         ]
-        windows: Link { libs: ["winmm", "user32", "ole32", "shell32", "comctl32", "gdi32", "advapi32", "crypt32", "ws2_32"] }
+        windows: Link { libs: ["bcrypt", "winmm", "user32", "ole32", "shell32", "comctl32", "gdi32", "advapi32", "crypt32", "ws2_32"] }
     }
 }

@@ -3,6 +3,17 @@ namespace wakedive
 // Windows x64 ABI. Handles and interface pointers are 64 bits. All addresses
 // passed to the audio driver live in a fixed GlobalAlloc block until reset.
 extern service Win {
+    fn open_token(handle: u64, rights: u32, @ptr mut token: [u64]) -> i32 = "OpenProcessToken"
+    fn token_info(token: u64, kind: u32, @ptr mut out: [u64], size: u32, @ptr mut n: [u32]) -> i32 = "GetTokenInformation"
+    fn equal_sid(a: u64, b: u64) -> i32 = "EqualSid"
+    fn ready_event(attrs: u64, @ptr name: [u16], flags: u32, access: u32) -> u64 = "CreateEventExW"
+    fn open_event(access: u32, inherit: i32, @ptr name: [u16]) -> u64 = "OpenEventW"
+    fn signal(event: u64) -> i32 = "SetEvent"
+    fn timestamp(@ptr mut value: [u64]) = "GetSystemTimeAsFileTime"
+    fn random(alg: u64, @ptr mut data: [u8], size: u32, flags: u32) -> i32 = "BCryptGenRandom"
+    fn provider(@ptr mut out: [u64], @ptr alg: [u16], impl_name: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider"
+    fn close_provider(alg: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider"
+    fn hmac(alg: u64, @ptr key: [u8], key_len: u32, @ptr data: [u8], size: u32, @ptr mut mac: [u8], len: u32) -> i32 = "BCryptHash"
     fn last_input(@ptr mut info: [u32]) -> i32 = "GetLastInputInfo"
     fn wsa_init(version: u16, @ptr mut buf: [u64]) -> i32 = "WSAStartup"
     fn wsa_end() -> i32 = "WSACleanup"

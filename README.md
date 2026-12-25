@@ -31,7 +31,7 @@ Wake Dive recognizes the phrase on your computer without uploading audio. With *
 
 1. Extract the entire ZIP and open `WakeDive.exe`. Keep both model files in the same folder as the app.
 2. Click the waveform in the system tray. Choose your microphone, then **Train my voice**. Say “Hey Skydive” once. Choose **Train again** for two more samples.
-3. Choose **Test locally** and **Start listening** to try it without opening Skydive. When you’re ready, select **Voice + screen sharing** and start listening again. Approve the prompt with the account you trained. A different administrator account has its own voice profile. [More about Windows setup and privacy](windows/README.md).
+3. Choose **Test locally** and **Start listening** to try it without opening Skydive. When you’re ready, select **Voice + screen sharing** and start listening again. Approve the prompt with the account you trained. If Windows requires a different account, Wake Dive stays paused. You can still choose **Open Skydive only**. [More about Windows setup and privacy](windows/README.md).
 
 ### macOS 14+ on Apple Silicon
 
@@ -43,7 +43,13 @@ Open Wake Dive in the menu bar and choose **Set up…** under **Voice Match**. R
 
 ### Which computer answers?
 
-If your Mac and PC can both hear you, use a trusted local network. Turn on **Coordinate across devices on LAN** on the Mac and **Coordinate on my network** on the PC. Wake Dive uses recent mouse and keyboard activity to favor the computer you’re using. The computers share activity times and sound levels. Audio and voiceprints stay on each device. Turn off coordination on a paused or untrained device so it doesn’t prevent the other one from answering.
+Wake Dive favors the computer you?ve used most recently. A paused listener, a local test or an unfinished Voice Match setup won?t take priority over a working device.
+
+**Pair your computers once after upgrading both to 0.5.1.** Earlier versions cannot join the group.
+
+1. Pause listening on Windows. Enable **Coordinate on my network** on the PC and **Power & Advanced ? Coordinate across devices on LAN** on the Mac.
+2. Choose **New key** on one computer. It copies a private group key to the clipboard. Transfer it privately to the other computer, copy it there and choose **Paste key**. Clear both clipboards afterward.
+3. Resume listening. Keep both clocks synchronized. If you replace the key, paste the new one on every other device.
 
 ## Can someone else wake Skydive?
 
@@ -64,7 +70,7 @@ On an M4 Mac mini, the Blood engine processed 50 minutes of synthetic audio in *
 <details>
 <summary><strong>How the two apps choose a device and check your voice</strong></summary>
 
-The [shared engine](shared/) handles wake detection, speaker features, similarity scoring and device selection. On a trusted network, the apps exchange WDV1 packets on UDP port 47891. The selection uses recent input, the loudest 100 ms of audio and a device ID to break ties. Packet loss can cause both computers to answer.
+The [shared engine](shared/) handles wake detection, speaker features, similarity scoring and device selection. On a trusted network, the apps authenticate WDV2 packets on UDP port 47891 with HMAC-SHA256. The shared key authorizes the group. Activity times, device IDs, sound levels and status are visible on the network. Audio and voiceprints stay on each device. The selection uses recent input, the loudest 100 ms of audio and a device ID to break ties. Packet loss can cause both computers to answer.
 
 ### Voice Match on Mac
 
