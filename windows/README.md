@@ -7,7 +7,7 @@ Extract the entire ZIP and run **WakeDive.exe**. Quit older copies from their tr
 1. Choose your microphone. Click **Train my voice** and say "Hey Skydive" once. Wait for the saved count to increase.
 2. Click **Train again** for two more samples. Use your normal speaking voice at your usual distance. You can add more samples later. Use **Delete** to remove the local profile.
 3. Select **Test locally**, then **Start listening** to check your voice without opening Skydive. With three saved samples and Voice Match on, failed checks block the wake. Before enrollment, local testing checks only the wake phrase.
-4. Select **Voice + screen sharing** for hands-free activation. Click **Start listening** and approve the Windows elevation prompt. End the voice session in Skydive itself.
+4. Select **Voice + screen sharing** for hands-free activation. Click **Start listening** and approve the Windows elevation prompt with your own account. If a different administrator is required, the tray stays paused with your settings intact. You can still use **Open Skydive only** or **Test locally**. End the voice session in Skydive itself.
 
 **Require Voice Match** defaults to on. Automatic Skydive activation is blocked until three samples are saved. Missing or unusable model data and failed checks block activation. Each additional sample must match the existing profile. Raising the match threshold makes acceptance stricter. The wake threshold controls phrase detection separately. Lowering it increases sensitivity. Similar words, including "Hey Sky Drive", can trigger detection.
 
@@ -17,7 +17,11 @@ Voice matching can reject your voice or accept someone else. A recording of you 
 
 The listener processes 16 kHz mono audio in memory and keeps up to two seconds of recent samples for verification. It stores the count and combined speaker embedding under the signed-in user's Windows DPAPI protection in HKCU\Software\WakeDive. It saves no audio files. Mac and PC profiles stay separate. After activation, Skydive handles microphone and screen sharing.
 
-**Coordinate on my network** is opt-in. Enable it on both devices on a trusted private LAN. The default active window is 30 minutes. The app checks elapsed time since mouse or keyboard input, without recording coordinates or keys. WDV1 UDP on port 47891 carries an identifier, activity time, audio level and status. A recent claim suppresses duplicate activations. Idle computers defer to active ones. Packets are unauthenticated and best effort, so lost packets can allow duplicate wakes. No firewall rules are added.
+## Pair your computers
+
+Install 0.5.1 on both devices. Pause listening, enable **Coordinate on my network**, then select **New key** on just one computer. Transfer the copied key privately and use **Paste key** on the others. Clear clipboard history after pairing. On Mac the controls are under **Power & Advanced**. Resume listening. Replacing the group key requires pairing again.
+
+Wake Dive protects the key with Windows DPAPI. WDV2 uses HMAC-SHA256 on UDP port 47891. Only devices with the group key can participate. Older unsigned packets, duplicates and messages more than five seconds from the local clock are ignored. Keep system clocks synchronized. Device IDs, recent activity times, audio levels and status are visible to others on your network. No audio, voiceprints, keystrokes or mouse coordinates are sent.
 
 ## Operating the tray
 
@@ -26,7 +30,7 @@ For a one-shot check, quit any running copy and launch `WakeDive.exe test-local`
 - The app starts paused. Click **Pause listening** before changing devices or enrollment. The meter shows live input while listening. The listener waits when another app is recording or the desktop is locked.
 - **Resume when the mic is free** enables automatic rearming. Otherwise a successful wake leaves Wake Dive paused. **Start paused at sign-in** adds a current-user Run entry.
 - Voice mode uses a standard Windows administrator prompt to match Skydive on this PC. The elevated instance stays elevated until quit. Wake Dive checks the installed package, executable, foreground window and mic state before sending Ctrl+D once. Avoid changing focus during that handoff. Microphone ownership confirms capture only.
-- The old Windows app has no Voice Match. Close it before training or testing.
+- If two inputs share a name, choose the one with the matching endpoint suffix. If you chose a specific microphone before 0.5.1, select it again once after upgrading. Windows default needs no changes. On small displays, scroll the panel to reach the bottom controls.
 
 ## Build from source
 
@@ -34,8 +38,8 @@ Use Blood 0.0.21, Visual Studio Build Tools, and the Windows SDK on x64 Windows.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
-.\build\0.5.0\WakeDive-cli.exe probe
-.\build\0.5.0\WakeDive-cli.exe speaker-check
+.\build\0.5.1\WakeDive-cli.exe probe
+.\build\0.5.1\WakeDive-cli.exe speaker-check
 ```
 
 The build checks native controls and tray callbacks, a loopback UDP probe, a synthetic numerical model input and Blood tests without recording. The CLI also supports detect, score FILE.pcm and compare A.pcm B.pcm for raw mono 16 kHz signed PCM16. Compare uses 0.3 to 2 second clips. It neither reads nor writes your enrolled profile.

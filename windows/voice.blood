@@ -35,13 +35,66 @@ priv fn is_skydive(pid: u32) -> bool needs { Win } {
     std.utf16.utf16_to_utf8_lossy(buf[..n[0].to_u64()]).lower().ends_with("\\skydive.exe")
 }
 
+// Only the same Windows user can take over the tray. Never transfer a
+// voiceprint across accounts. The old instance stays paused until the new
+// one has verified both access tokens and acknowledged the handoff.
+priv fn limited_token() -> bool needs { Win } {
+    let token: [u64; 1] = [0]
+    if Win.open_token(0xffffffffffffffff, 8, mut token) == 0 { return false }
+    defer { let _ = Win.close(token[0]) }
+    let n: [u32; 1] = [0]
+    let info: [u64; 16] = [0; 16]
+    Win.token_info(token[0], 18, mut info, 128, mut n) != 0 && info[0] == 3
+}
+
+priv fn token_owner(handle: u64, mut buf: [u64]) -> bool needs { Win } {
+    let token: [u64; 1] = [0]
+    if Win.open_token(handle, 8, mut token) == 0 { return false }
+    defer { let _ = Win.close(token[0]) }
+    let n: [u32; 1] = [0]
+    Win.token_info(token[0], 1, mut buf, 128, mut n) != 0 && buf[0] != 0
+}
+
+priv fn same_account(pid: u32) -> bool needs { Win } {
+    let parent = Win.open_process(4096, 0, pid)
+    if parent == 0 { return false }
+    defer { let _ = Win.close(parent) }
+    let a: [u64; 16] = [0; 16]
+    let b: [u64; 16] = [0; 16]
+    token_owner(parent, mut a) && token_owner(0xffffffffffffffff, mut b) && Win.equal_sid(a[0], b[0]) != 0
+}
+
+priv fn acknowledge(parent: u64) -> bool needs { Win } {
+    if parent == 0 { return false }
+    let pid = window_pid(parent)
+    if !same_account(pid) { return false }
+    let event = Win.open_event(2, 0, wide("Local\\WakeDive.Ready.$pid"))
+    if event == 0 { return false }
+    defer { let _ = Win.close(event) }
+    Win.signal(event) != 0
+}
+
+// Exercise the handshake with our own hidden test window. No UAC prompt.
+priv fn handoff_check(h: u64) -> bool needs { Win } {
+    let pid = Win.self_pid()
+    if !same_account(pid) || acknowledge(0) || same_account(0) { return false }
+    let event = Win.ready_event(0, wide("Local\\WakeDive.Ready.$pid"), 0, 0x100002)
+    if event == 0 { return false }
+    defer { let _ = Win.close(event) }
+    acknowledge(h) && Win.wait(event, 50) == 0
+}
+
 // The settings window requests elevation only for explicit voice actions.
 priv fn request_voice_listener(exe: str, manual: bool) -> bool needs { Win } {
-    if exe.is_empty() { return false }
+    if exe.is_empty() || !limited_token() { return false }
+    let pid = Win.self_pid()
+    let event = Win.ready_event(0, wide("Local\\WakeDive.Ready.$pid"), 0, 0x100002)
+    if event == 0 { return false }
+    defer { let _ = Win.close(event) }
     let verb = std.sys.utf8_to_utf16_nul("runas")
     let path = std.sys.utf8_to_utf16_nul(exe)
     let args = wide(if manual { "tray-wake" } else { "tray-listen" })
-    Win.run_as(0, verb, path, args, 0, 1) > 32
+    Win.run_as(0, verb, path, args, 0, 1) > 32 && Win.wait(event, 5000) == 0
 }
 
 priv fn target_ready(hwnd: u64, pid: u32) -> bool needs { std.Unsafe, Win } {

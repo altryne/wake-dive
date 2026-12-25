@@ -14,23 +14,30 @@ priv struct Preferences {
     coordinate: bool = false
     minutes: u64 = 30
     input: str
+    endpoint: str = ""
 }
 
 priv fn defaults() -> Preferences {
     Preferences { cutoff: 96, mode: 0, repeat: false, input: "" }
 }
 
-// No audio or session state is persisted. Store the waveIn device name rather
-// than the enumeration index, which can change when a headset is unplugged.
+// Version 3 stores name and endpoint as separate NUL-terminated strings.
 priv fn decode_settings(data: [u16]) -> Preferences {
-    if data.len() < 5 || data.len() > 41 || data[1] < 30 || data[1] > 99 ||
+    if data.len() < 5 || data.len() > 552 || data[1] < 30 || data[1] > 99 ||
         data[2] > 2 || data[3] > 1 || data[data.len() - 1] != 0 { return defaults() }
     let start: u64 = if data[0] == 1 { 4 } else { 8 }
-    if data.len() <= start || data.len() > start + 32 { return defaults() }
+    if data.len() <= start || (data[0] != 3 && data.len() > start + 32) { return defaults() }
+    let end = start
+    while end < data.len() && data[end] != 0 { end += 1 }
+    if end - start > 31 { return defaults() }
     let p = Preferences { cutoff: data[1].to_u64(), mode: data[2].to_u64(), repeat: data[3] == 1,
-        input: std.utf16.utf16_to_utf8_lossy(data[start..data.len() - 1]) }
+        input: std.utf16.utf16_to_utf8_lossy(data[start..end]) }
     if data[0] == 1 { return p }
-    if data[0] != 2 || data[4] > 1 || data[5] < 15 || data[5] > 75 || data[6] > 1 ||
+    if data[0] == 3 {
+        if end + 2 > data.len() { return defaults() }
+        p.endpoint = std.utf16.utf16_to_utf8_lossy(data[end+1..data.len()-1])
+    }
+    if (data[0] != 2 && data[0] != 3) || data[4] > 1 || data[5] < 15 || data[5] > 75 || data[6] > 1 ||
         (data[7] != 5 && data[7] != 15 && data[7] != 30 && data[7] != 60) { return defaults() }
     p.match_voice = data[4] == 1
     p.sensitivity = data[5].to_u64()
@@ -40,18 +47,19 @@ priv fn decode_settings(data: [u16]) -> Preferences {
 }
 
 priv fn encode_settings(p: Preferences) -> Vec<u16> {
-    let data: Vec<u16> = [2, p.cutoff.to_u16(), p.mode.to_u16(), if p.repeat { 1 } else { 0 },
+    let data: Vec<u16> = [3, p.cutoff.to_u16(), p.mode.to_u16(), if p.repeat { 1 } else { 0 },
         if p.match_voice { 1 } else { 0 }, p.sensitivity.to_u16(), if p.coordinate { 1 } else { 0 }, p.minutes.to_u16()]
     for c in wide(p.input) { data.push(c) }
+    for c in wide(p.endpoint) { data.push(c) }
     data
 }
 
 priv fn preferences() -> Preferences needs { UI } {
     let buf: Vec<u16> = []
-    for _ in 0..41 { buf.push(0) }
-    let size: [u32; 1] = [82]
-    if UI.get(USER, wide(PREFS), wide("Settings"), 8, 0, mut buf.items.slice_mut(0, 41), mut size) != 0 ||
-        size[0] > 82 || size[0] % 2 != 0 { return defaults() }
+    for _ in 0..552 { buf.push(0) }
+    let size: [u32; 1] = [1104]
+    if UI.get(USER, wide(PREFS), wide("Settings"), 8, 0, mut buf.items.slice_mut(0, 552), mut size) != 0 ||
+        size[0] > 1104 || size[0] % 2 != 0 { return defaults() }
     decode_settings(buf[..size[0].to_u64() / 2])
 }
 
@@ -82,12 +90,56 @@ priv fn input_name(id: u64) -> str needs { UI } {
     std.utf16.utf16_to_utf8_lossy(info[4..n])
 }
 
-priv fn input_id(name: str) -> Option<u32> needs { UI } {
-    if name.is_empty() { return .Some(DEFAULT_INPUT) }
+priv struct Input {
+    name: str
+    endpoint: str
+}
+
+// DRV_QUERYFUNCTIONINSTANCEID returns the MMDevice endpoint identity. The
+// waveIn numeric index can change each time a device is attached.
+priv fn inputs() -> Vec<Input> needs { UI } {
+    let list: Vec<Input> = []
     for id in 0..UI.inputs().to_u64() {
-        if input_name(id) == name { return .Some(id.to_u32()) }
+        let buf: Vec<u16> = []
+        for _ in 0..512 { buf.push(0) }
+        let endpoint = ""
+        if UI.endpoint(id, 0x811, mut buf.items.slice_mut(0, 512), 1024) == 0 {
+            let n: u64 = 0
+            while n < 512 && buf[n] != 0 { n += 1 }
+            if n < 512 { endpoint = std.utf16.utf16_to_utf8_lossy(buf[..n]) }
+        }
+        list.push(Input { name: input_name(id), endpoint: endpoint })
     }
-    .None
+    list
+}
+
+priv fn input_id(p: Preferences, list: [Input]) -> Option<u32> {
+    // Even one matching name could be a replacement for a disconnected mic.
+    if p.endpoint.is_empty() {
+        if p.input.is_empty() { return .Some(DEFAULT_INPUT) }
+        return .None
+    }
+    let found: Option<u32> = .None
+    for i in 0..list.len() {
+        if p.endpoint == list[i].endpoint {
+            if found.is_some() { return .None }
+            found = .Some(i.to_u32())
+        }
+    }
+    found
+}
+
+priv fn input_label(list: [Input], i: u64) -> str {
+    if list[i].endpoint.is_empty() { return "Unavailable" }
+    for j in 0..list.len() {
+        if i != j && list[i].name == list[j].name {
+            // Prefix the stable suffix so it remains visible even with long names.
+            let id = std.bytes.of_str(list[i].endpoint)
+            let suffix = if id.len() >= 9 { std.bytes.to_str(id[id.len()-9..id.len()-1]) ?? "" } else { "" }
+            return "[${i+1} ${suffix}] ${list[i].name}"
+        }
+    }
+    list[i].name.clone()
 }
 
 priv fn caption(h: u64, id: i32, s: str) needs { UI } {
@@ -98,18 +150,19 @@ priv fn send(h: u64, id: i32, m: u32, w: u64, l: u64) -> i64 needs { UI } {
     UI.message(UI.child(h, id), m, w, l)
 }
 
-priv fn refresh_inputs(h: u64, p: Preferences) needs { UI } {
+priv fn refresh_inputs(h: u64, p: Preferences, mut list: Vec<Input>) needs { UI } {
     let combo = UI.child(h, 103)
     let _ = UI.message(combo, 0x14b, 0, 0)
     let _ = UI.string(combo, 0x143, 0, wide("Windows default"))
+    list = inputs()
     let selected: u64 = 0
-    for id in 0..UI.inputs().to_u64() {
-        let name = input_name(id)
-        let _ = UI.string(combo, 0x143, 0, wide(if name.is_empty() { "Unavailable" } else { name }))
-        if !name.is_empty() && name == p.input { selected = id + 1 }
+    for i in 0..list.len() {
+        let _ = UI.string(combo, 0x143, 0, wide(input_label(list, i)))
     }
-    if selected == 0 && !p.input.is_empty() {
-        selected = UI.string(combo, 0x143, 0, wide("Missing - ${p.input}")).to_u64()
+    if input_id(p, list) is .Some(id) {
+        if id != DEFAULT_INPUT { selected = id.to_u64() + 1 }
+    } else {
+        selected = UI.string(combo, 0x143, 0, wide("Select microphone: ${p.input}")).to_u64()
     }
     let _ = UI.message(combo, 0x14e, selected, 0)
 }
@@ -123,7 +176,7 @@ priv fn typeface(height: i32, weight: i32) -> u64 needs { UI } {
     UI.font(-height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI"))
 }
 
-priv fn settings_panel(h: u64, p: Preferences, normal: u64, bold: u64, title: u64) needs { UI } {
+priv fn settings_panel(h: u64, p: Preferences, mut list: Vec<Input>, normal: u64, bold: u64, title: u64) needs { UI } {
     let action: u32 = 0x1000b
     control(h, title, 201, "Static", "Wake Dive", 0, 98, 21, 360, 37)
     control(h, normal, 202, "Static", "Paused", 0, 99, 62, 425, 25)
@@ -132,7 +185,7 @@ priv fn settings_panel(h: u64, p: Preferences, normal: u64, bold: u64, title: u6
     control(h, bold, 204, "Static", "Microphone", 0, 40, 146, 163, 24)
     control(h, normal, 111, "Button", "Refresh", action, 257, 143, 82, 27)
     control(h, normal, 103, "ComboBox", "", 0x210003, 40, 180, 299, 225)
-    refresh_inputs(h, p)
+    refresh_inputs(h, p, mut list)
     control(h, normal, 203, "msctls_progress32", "", 1, 40, 214, 299, 5)
     control(h, bold, 205, "Static", "When I say \"Hey Skydive\"", 0, 40, 239, 300, 24)
     control(h, normal, 104, "ComboBox", "", 0x210003, 40, 267, 299, 170)
@@ -166,7 +219,9 @@ priv fn settings_panel(h: u64, p: Preferences, normal: u64, bold: u64, title: u6
 
     control(h, bold, 117, "Button", "Coordinate on my network", 0x10003, 396, 366, 300, 24)
     let _ = send(h, 117, 0xf1, if p.coordinate { 1 } else { 0 }, 0)
-    control(h, normal, 217, "Static", "Use recent mouse and keyboard activity.", 0, 396, 398, 300, 23)
+    control(h, normal, 122, "Button", "New key", action, 396, 396, 83, 28)
+    control(h, normal, 123, "Button", "Paste key", action, 487, 396, 85, 28)
+    control(h, normal, 217, "Static", "Unpaired", 0, 582, 401, 115, 22)
     control(h, normal, 220, "Static", "Active within", 0, 396, 437, 143, 23)
     control(h, normal, 118, "ComboBox", "", 0x210003, 539, 433, 155, 160)
     let index: u64 = 0
@@ -190,4 +245,21 @@ test "round trip saved wake preferences and reject unsafe values" {
     assert decode_settings(data).cutoff == 96
     assert !decode_settings(data).repeat
     assert decode_settings([]).input.is_empty()
+}
+
+test "duplicate microphone names require a selection and survive endpoint reordering" {
+    let a = Input { name: "USB", endpoint: "recording-one" }
+    let b = Input { name: "USB", endpoint: "recording-two" }
+    let p = decode_settings([2, 96, 0, 0, 1, 34, 0, 30, 85, 83, 66, 0])
+    assert p.input == "USB"
+    assert input_id(p, [b.clone()]).is_none()
+    assert input_id(decode_settings(encode_settings(p)), [b.clone()]).is_none()
+    assert (input_id(defaults(), [b.clone()]) ?? 99) == DEFAULT_INPUT
+    assert input_id(p, [a.clone(), b.clone()]).is_none()
+    assert input_label([a.clone(), b.clone()], 0) != input_label([a.clone(), b.clone()], 1)
+    p.endpoint = b.endpoint.clone()
+    let saved = decode_settings(encode_settings(p))
+    assert (input_id(saved, [a.clone(), b.clone()]) ?? 99) == 1
+    assert (input_id(saved, [b.clone(), a.clone()]) ?? 99) == 0
+    assert input_id(saved, [a.clone()]).is_none()
 }

@@ -2,6 +2,17 @@ namespace wakedive
 
 // Native x64 window, notification area and common controls.
 extern service UI {
+    fn move_window(h: u64, x: i32, y: i32, w: i32, height: i32, paint: i32) -> i32 = "MoveWindow"
+    fn bounds(h: u64, @ptr mut rect: [i32]) -> i32 = "GetWindowRect"
+    fn map_points(src: u64, dst: u64, @ptr mut rect: [i32], count: u32) -> i32 = "MapWindowPoints"
+    fn work(action: u32, param: u32, @ptr mut rect: [i32], flags: u32) -> i32 = "SystemParametersInfoW"
+    fn scroll_info(h: u64, bar: i32, @ptr mut info: [i32]) -> i32 = "GetScrollInfo"
+    fn set_scroll(h: u64, bar: i32, @ptr info: [i32], redraw: i32) -> i32 = "SetScrollInfo"
+    fn scroll(h: u64, dx: i32, dy: i32, src: u64, clip: u64, update_region: u64, rect: u64, flags: u32) -> i32 = "ScrollWindowEx"
+    fn origin(dc: u64, x: i32, y: i32, @ptr mut old: [i32]) -> i32 = "SetWindowOrgEx"
+    fn offset(h: u64, bar: i32) -> i32 = "GetScrollPos"
+    fn client(h: u64, @ptr mut rect: [i32]) -> i32 = "GetClientRect"
+    fn endpoint(id: u64, m: u32, @ptr mut data: [u16], bytes: u64) -> u32 = "waveInMessage"
     fn stock(n: i32) -> u64 = "GetStockObject"
     fn ink(dc: u64, color: u32) -> u32 = "SetDCBrushColor"
     fn select(dc: u64, obj: u64) -> u64 = "SelectObject"
@@ -62,10 +73,62 @@ priv const TRAY: u32 = 0x8002
 priv const REVEAL: u32 = 0x8003
 priv const CLASS_NAME: str = "WakeDive.Settings.v2"
 
+priv fn fit_axis(available: i32, full: i32) -> i32 {
+    std.num.min(full, std.num.max(1, available))
+}
+
+priv fn scroll_axis(h: u64, bar: i32, command: u64, page: i32) needs { UI } {
+    let total = if bar == 0 { 736 } else { 574 }
+    let info: [i32; 7] = [28, 0x17, 0, 0, 0, 0, 0]
+    let _ = UI.scroll_info(h, bar, mut info)
+    let before = info[5]
+    let n = if page > 0 { page } else { info[4] }
+    if n <= 0 { return }
+    let target = if command == 0 { before - 36 } else if command == 1 { before + 36 }
+        else if command == 2 { before - n } else if command == 3 { before + n }
+        else if command == 4 || command == 5 { info[6] }
+        else if command == 6 { 0 } else if command == 7 { total } else { before }
+    let pos = std.num.max(0, std.num.min(total - n, target))
+    let next: [i32; 7] = [28, 7, 0, total - 1, n, pos, 0]
+    let _ = UI.set_scroll(h, bar, next, 1)
+    let delta = before - pos
+    if delta != 0 {
+        let _ = UI.scroll(h, if bar == 0 { delta } else { 0 }, if bar == 1 { delta } else { 0 }, 0, 0, 0, 0, 7)
+    }
+}
+
+test "settings fit a 768px display at 150 percent with taskbar and chrome" {
+    assert fit_axis(768 * 100 / 150 - 48, 613) == 464
+    assert fit_axis(1040, 613) == 613
+    assert fit_axis(640, 752) == 640
+}
+
 @c_fn("wake_window")
 pub fn wake_window(h: u64, m: u32, w: u64, l: u64) -> i64 {
     provide { UI } {
-        if m == 0x14 { paint_base(w)
+        if m == 5 && w != 1 {
+            let rect: [i32; 4] = [0, 0, 0, 0]
+            if UI.client(h, mut rect) != 0 {
+                scroll_axis(h, 0, 8, rect[2])
+                // Changing either scrollbar can synchronously resize the other axis.
+                if UI.client(h, mut rect) != 0 { scroll_axis(h, 1, 8, rect[3]) }
+            }
+            return 0
+        }
+        if (m == 0x114 || m == 0x115) && l == 0 {
+            scroll_axis(h, if m == 0x114 { 0 } else { 1 }, w & 65535, 0)
+            return 0
+        }
+        if m == 0x20a {
+            scroll_axis(h, 1, if (w & 0x80000000) == 0 { 0 } else { 1 }, 0)
+            return 0
+        }
+        if m == 0x14 {
+            let old: [i32; 2] = [0, 0]
+            let _ = UI.origin(w, UI.offset(h, 0), UI.offset(h, 1), mut old)
+            paint_base(w)
+            let restore: [i32; 2] = [0, 0]
+            let _ = UI.origin(w, old[0], old[1], mut restore)
             return 1
         }
         if m == 0x2b && l != 0 {
@@ -118,9 +181,14 @@ priv fn window(icon: u64) -> u64 needs { UI, Win, std.Unsafe } {
     let style: u32 = 0x02ca0000
     let r: [i32; 4] = [0, 0, 736, 574]
     let _ = UI.adjust(mut r, style, 0, 0)
-    let width = r[2] - r[0]
-    let height = r[3] - r[1]
-    let h = UI.create(0, name, wide("Wake Dive"), style, std.num.max(0, (UI.metrics(0) - width) / 2), std.num.max(0, (UI.metrics(1) - height) / 2), width, height, 0, 0, instance, 0)
+    let area: [i32; 4] = [0, 0, UI.metrics(0), UI.metrics(1)]
+    let _ = UI.work(48, 0, mut area, 0)
+    let w = area[2] - area[0]
+    let height_available = area[3] - area[1]
+    let width = fit_axis(w, r[2] - r[0] + if height_available < r[3] - r[1] { UI.metrics(2) } else { 0 })
+    let height = fit_axis(height_available, r[3] - r[1] + if w < r[2] - r[0] { UI.metrics(3) } else { 0 })
+    let h = UI.create(0, name, wide("Wake Dive"), style, area[0] + (w - width) / 2,
+        area[1] + (height_available - height) / 2, width, height, 0, 0, instance, 0)
     // Only reveal and Explorer restart notifications cross integrity levels.
     let _ = UI.filter(h, REVEAL, 1, 0)
     h

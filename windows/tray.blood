@@ -29,7 +29,7 @@ priv fn display(mut a: Panel, status: str) needs { UI } {
     caption(a.h, 202, status)
     let on = a.enabled || a.connecting
     caption(a.h, 101, if a.connecting { "Cancel" } else if on { "Pause listening" } else { "Start listening" })
-    for id in [103i32, 104, 111, 102, 113, 114, 115, 116, 117, 118] {
+    for id in [103i32, 104, 111, 102, 113, 114, 115, 116, 117, 118, 122, 123] {
         let _ = UI.enable(UI.child(a.h, id), if on { 0 } else { 1 })
     }
     let icon = if a.cap.mic != 0 || a.connecting { a.active } else { a.idle }
@@ -69,8 +69,8 @@ priv fn start_action(mut a: Panel, mode: u64) needs { UI, Win, std.Unsafe } {
     }
 }
 
-priv fn control_action(h: u64, id: u64, notification: u64, mut p: Preferences, exe: str) needs { UI } {
-    if id == 111 { refresh_inputs(h, p) }
+priv fn control_action(h: u64, id: u64, notification: u64, mut p: Preferences, mut list: Vec<Input>, exe: str) needs { UI } {
+    if id == 111 { refresh_inputs(h, p, mut list) }
     if id == 108 {
         if !login(exe, send(h, 108, 0xf0, 0, 0) == 1) {
             let _ = send(h, 108, 0xf1, if launches_at_login() { 1 } else { 0 }, 0)
@@ -80,14 +80,17 @@ priv fn control_action(h: u64, id: u64, notification: u64, mut p: Preferences, e
     }
     if id == 103 && notification == 1 {
         let index = send(h, 103, 0x147, 0, 0)
-        if index == 0 { p.input = "" }
-        else if index > 0 {
-            let name = input_name(index.to_u64() - 1)
-            if name.is_empty() {
-                refresh_inputs(h, p)
+        if index == 0 {
+            p.input = ""
+            p.endpoint = ""
+        } else if index > 0 {
+            let pos = index.to_u64() - 1
+            if pos >= list.len() || list[pos].endpoint.is_empty() {
+                refresh_inputs(h, p, mut list)
                 return
             }
-            p.input = name
+            p.input = list[pos].name.clone()
+            p.endpoint = list[pos].endpoint.clone()
         }
     } else if id == 104 && notification == 1 {
         let index = send(h, 104, 0x147, 0, 0)
@@ -141,6 +144,21 @@ priv fn ui_check(h: u64, p: Preferences) -> u8 needs { UI, Win } {
         if msg[2] == 120 && msg[3] == 0x202 { seen |= 2 }
         if msg[2] == 120 && msg[3] == 0x205 { seen |= 4 }
     }
+    // Simulate the logical work area of a 768px screen at 150%.
+    if UI.move_window(h, 0, 0, 760, 464, 0) == 0 { return 24 }
+    let _ = UI.message(h, 0x115, 7, 0)
+    let _ = UI.message(h, 0x114, 6, 0)
+    let area: [i32; 4] = [0, 0, 0, 0]
+    if UI.client(h, mut area) == 0 { return 25 }
+    for id in [102i32, 112, 109, 122, 123] {
+        if id == 112 { let _ = UI.message(h, 0x114, 7, 0) }
+        let bounds: [i32; 4] = [0, 0, 0, 0]
+        if UI.bounds(UI.child(h, id), mut bounds) == 0 { return 26 }
+        let _ = UI.map_points(0, h, mut bounds, 2)
+        if bounds[0] < 0 || bounds[1] < 0 || bounds[2] > area[2] || bounds[3] > area[3] { return 27 }
+    }
+    let _ = UI.message(h, 0x115, 6, 0)
+    if UI.offset(h, 1) != 0 { return 28 }
     if seen == 7 { return 0 }
     16
 }
@@ -151,6 +169,7 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
     if command != "ui-check" {
         let other = Win.find(0, 0, wide(CLASS_NAME), 0)
         if approved {
+            if !acknowledge(other) { return 3 }
             for _ in 0..50 {
                 if other == 0 { break }
                 Win.sleep(50)
@@ -181,13 +200,24 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
     }
     defer { let _ = UI.destroy(h) }
     let p = preferences()
-    settings_panel(h, p, normal, bold, title)
+    let list: Vec<Input> = []
+    settings_panel(h, p, mut list, normal, bold, title)
     if !tray_icon(h, idle, 0, "Paused") {
         if command != "ui-check" { alert(h, "Could not add Wake Dive to the notification area.") }
         return 6
     }
     defer { let _ = tray_icon(h, idle, 2, "") }
     if command == "ui-check" {
+        if !handoff_check(h) { return 23 }
+        if !key_storage_check() { return 31 }
+        if !list.is_empty() {
+            for i in 0..list.len() {
+                if list[i].endpoint.is_empty() { return 29 }
+                let chosen = defaults()
+                chosen.endpoint = list[i].endpoint.clone()
+                if (input_id(chosen, list) ?? DEFAULT_INPUT) != i.to_u32() { return 30 }
+            }
+        }
         if !lan_check(h) { return 19 }
         return ui_check(h, p)
     }
@@ -195,6 +225,8 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
     show_profile(h, v)
     let lan = new_lan()
     defer { disconnect(mut lan) }
+    lan.code = saved_key()
+    if !lan.code.is_empty() { caption(h, 217, "Key saved") }
     if p.coordinate { configure_lan(mut lan, h, mut p) }
     let a = Panel { h: h, idle: idle, active: active, status: "", enabled: false, connecting: false,
         next_check: 0, last_buffer: 0, cap: empty_capture(), voice: new_voice() }
@@ -230,7 +262,8 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
                 break
             }
             if m == 0x8040 && msg[0] == h && msg[2] == lan.sock && lan.sock != NO_SOCKET {
-                let _ = receive(mut lan, false)
+                let ready = eligible(a.enabled, a.cap.mic != 0 || lan.armed, a.training, testing, p, v.count)
+                let _ = receive(mut lan, false, ready)
                 continue
             }
             if m != ACTION || msg[0] != h {
@@ -253,6 +286,18 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
             if id == 109 {
                 quit = true
                 break
+            }
+            if id == 122 || id == 123 {
+                if a.enabled || a.connecting { continue }
+                if !lan.code.is_empty() && UI.box(h, wide("Replace the LAN key? All computers must use the same key."), wide("Wake Dive"), 0x124) != 6 { continue }
+                if pair_device(h, id == 122) {
+                    lan.code = saved_key()
+                    lan.receipts.clear()
+                    lan.claim_until = 0
+                    caption(h, 217, if id == 122 { "Key copied" } else { "Key saved" })
+                    configure_lan(mut lan, h, mut p)
+                } else { alert(h, "Could not save key. Copy a new Wake Dive key and try again.") }
+                continue
             }
             if id == 110 { show_panel(h) }
             else if id == 112 || id == 2 { let _ = UI.show(h, 0) }
@@ -281,6 +326,11 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
                 display(mut a, "Paused  ·  Microphone off")
             } else if (id == 101 || id == 102) && !a.connecting {
                 let manual = id == 102
+                if !manual && !p.input.is_empty() && p.endpoint.is_empty() {
+                    display(mut a, "Select your microphone again after upgrading.")
+                    show_panel(h)
+                    continue
+                }
                 if !manual && p.mode != 2 && p.match_voice && v.count < 3 {
                     display(mut a, "Train your voice first. Three samples required.")
                     show_panel(h)
@@ -296,7 +346,10 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
                     } else if request_voice_listener(exe, manual) {
                         quit = true
                         break
-                    } else { display(mut a, "Approval canceled  ·  Microphone off") }
+                    } else {
+                        display(mut a, "Paused. Same-account approval required.")
+                        alert(h, "Voice mode requires administrator approval under your own account. Your settings and voice profile are unchanged. You can also use Open Skydive only or Test locally.")
+                    }
                 } else if manual { start_action(mut a, 0) }
                 else {
                     a.enabled = true
@@ -310,7 +363,7 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
                         continue
                     }
                 }
-                control_action(h, id, msg[3], mut p, exe)
+                control_action(h, id, msg[3], mut p, mut list, exe)
                 if id == 117 { configure_lan(mut lan, h, mut p) }
             }
         }
@@ -332,7 +385,7 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
             let age = now - lan.began
             if !lan.retried && age >= 80 {
                 lan.retried = true
-                announce(mut lan, "probe", [], false)
+                announce(mut lan, "probe", [], false, true)
             }
             if age >= 250 {
                 let action = election(lan, now, p.minutes.to_f64() * 60.0)
@@ -360,10 +413,10 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
                 if !release_input(mut a, mut audio, mut engine) { return 2 }
                 display(mut a, "Waiting for an unlocked PC and free mic")
             } else if a.cap.mic == 0 {
-                let .Some(device) = input_id(p.input) else {
+                let .Some(device) = input_id(p, inputs()) else {
                     a.enabled = false
                     a.training = false
-                    display(mut a, "Microphone missing. Refresh inputs.")
+                    display(mut a, "Refresh and reselect a microphone.")
                     continue
                 }
                 if !start(mut a.cap, device) {
@@ -434,8 +487,8 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
                         lan.armed = true
                         lan.began = Win.ticks()
                         lan.retried = false
-                        announce(mut lan, "armed", [], false)
-                        announce(mut lan, "probe", [], false)
+                        announce(mut lan, "armed", [], false, true)
+                        announce(mut lan, "probe", [], false, true)
                     }
                     let check = p.match_voice && (p.mode != 2 || v.count >= 3)
                     let sample = if a.training || check { embedding(exe, clip) } else { [] }
@@ -495,7 +548,10 @@ priv fn show_profile(h: u64, v: Voiceprint) needs { UI } {
 
 priv fn configure_lan(mut lan: Lan, h: u64, mut p: Preferences) needs { UI, Win } {
     if !p.coordinate { disconnect(mut lan) }
-    else if !connect_lan(mut lan, h, false) {
+    else if lan.code.is_empty() {
+        disconnect(mut lan)
+        caption(h, 217, "Key needed")
+    } else if !connect_lan(mut lan, h, false) {
         p.coordinate = false
         let _ = save_preferences(p)
         let _ = send(h, 117, 0xf1, 0, 0)
@@ -506,5 +562,21 @@ priv fn configure_lan(mut lan: Lan, h: u64, mut p: Preferences) needs { UI, Win 
 priv fn resolve(mut lan: Lan, claim: bool) needs { Win, std.Unsafe } {
     if !lan.armed { return }
     lan.armed = false
-    announce(mut lan, if claim { "claim" } else { "cancel" }, [], false)
+    announce(mut lan, if claim { "claim" } else { "cancel" }, [], false, false)
+}
+
+priv fn eligible(enabled: bool, capturing: bool, training: bool, testing: bool, p: Preferences, samples: u32) -> bool {
+    enabled && capturing && !training && !testing && p.mode != 2 && (!p.match_voice || samples >= 3)
+}
+
+test "only an available automatic listener can win a dormant probe" {
+    let p = defaults()
+    assert eligible(true, true, false, false, p, 3)
+    assert !eligible(false, true, false, false, p, 3)
+    assert !eligible(true, false, false, false, p, 3)
+    assert !eligible(true, true, true, false, p, 3)
+    assert !eligible(true, true, false, true, p, 3)
+    assert !eligible(true, true, false, false, p, 2)
+    p.mode = 2
+    assert !eligible(true, true, false, false, p, 3)
 }

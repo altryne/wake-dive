@@ -1,7 +1,32 @@
+import Foundation
 import XCTest
 @testable import WakeDiveCore
 
 final class WakeDiveCoreTests: XCTestCase {
+    func testAuthenticatedPeerEnvelope() {
+        let key = String(repeating: "0123456789abcdef", count: 4)
+        var auth = PeerEnvelope(key)!
+        let body = Data("{}".utf8)
+        let packet = auth.seal(body, now: 1700000000)
+        XCTAssertEqual(Array(packet.suffix(32)), [70, 203, 38, 199, 65, 70, 181, 253, 144, 254, 122, 164, 161, 18, 118, 201, 168, 185, 207, 76, 66, 76, 133, 239, 123, 21, 75, 44, 236, 121, 10, 218])
+        var bad = packet
+        bad[12] ^= 1
+        XCTAssertNil(auth.open(bad, now: 1700000000))
+        XCTAssertNil(auth.open(packet, now: 1700000006))
+        XCTAssertNil(auth.open(packet, now: 1699999994))
+        XCTAssertEqual(auth.open(packet, now: 1700000000), body)
+        XCTAssertNil(auth.open(packet, now: 1700000001))
+        XCTAssertNil(auth.open(Data("WDV1{}".utf8), now: 1700000000))
+        XCTAssertNil(PeerEnvelope(""))
+    }
+
+    func testPeerEligibility() {
+        XCTAssertFalse(PeerPairing.eligible(listening: true, training: false, requiresVoice: true, voiceReady: false))
+        XCTAssertFalse(PeerPairing.eligible(listening: false, training: false, requiresVoice: false, voiceReady: false))
+        XCTAssertFalse(PeerPairing.eligible(listening: true, training: true, requiresVoice: false, voiceReady: true))
+        XCTAssertTrue(PeerPairing.eligible(listening: true, training: false, requiresVoice: true, voiceReady: true))
+    }
+
     func testRingBufferWraparound() {
         let rb = AudioRing(16)
 

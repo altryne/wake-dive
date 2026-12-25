@@ -1,0 +1,150 @@
+namespace wakedive
+
+// WDV2 authenticates the magic, Unix seconds (UInt64 LE), and original JSON
+// bytes. Never parse, answer, or cache a message before verifying the tag.
+@derive(Copy)
+priv struct Receipt {
+    tag: [u8; 32]
+    expires: u64
+}
+
+priv fn unix_seconds() -> u64 needs { Win } {
+    let time: [u64; 1] = [0]
+    Win.timestamp(mut time)
+    time[0] / 10000000 - 11644473600
+}
+
+priv fn valid_code(code: [u8]) -> bool {
+    if code.len() != 64 { return false }
+    for c in code {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn tag_for(code: str, bytes: [u8]) -> Option<[u8; 32]> needs { Win } {
+    if !valid_code(code) { return .None }
+    let alg: [u64; 1] = [0]
+    if Win.provider(mut alg, wide("SHA256"), 0, 8) != 0 { return .None }
+    defer { let _ = Win.close_provider(alg[0], 0) }
+    let tag: [u8; 32] = [0; 32]
+    if Win.hmac(alg[0], code, 64, bytes, bytes.len().to_u32(), mut tag, 32) != 0 { return .None }
+    .Some(tag)
+}
+
+priv fn envelope(code: str, text: str, now: u64) -> std.bytes.Bytes needs { Win } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("WDV2")
+    for i in 0..8 { b.push_byte((now >> (i * 8)).to_u8()) }
+    b.push_str(text)
+    let .Some(tag) = tag_for(code, b) else { return std.bytes.Bytes.new() }
+    b.push_bytes(tag)
+    b
+}
+
+priv fn same_tag(a: [u8], b: [u8]) -> bool {
+    if a.len() != 32 || b.len() != 32 { return false }
+    let diff: u8 = 0
+    for i in 0..32 { diff |= a[i] ^ b[i] }
+    diff == 0
+}
+
+priv fn accept_packet(code: str, mut seen: Vec<Receipt>, data: [u8], now: u64) -> bool needs { Win } {
+    if data.len() < 45 || data.len() > 512 || wake.half(data, 0) != 0x4457 || wake.half(data, 2) != 0x3256 { return false }
+    let sent: u64 = 0
+    for i in 0..8 { sent |= data[4+i].to_u64() << (i*8) }
+    if std.num.max(sent, now) - std.num.min(sent, now) > 5 { return false }
+    let end = data.len() - 32
+    let .Some(tag) = tag_for(code, data[..end]) else { return false }
+    if !same_tag(tag, data[end..data.len()]) { return false }
+    let i: u64 = 0
+    while i < seen.len() {
+        if seen[i].expires < now {
+            let _ = seen.swap_remove(i) ?? { return false }
+        } else {
+            if same_tag(seen[i].tag, tag) { return false }
+            i += 1
+        }
+    }
+    if seen.len() >= 512 { return false }
+    seen.push(Receipt { tag: tag, expires: sent + 5 })
+    true
+}
+
+priv fn saved_key() -> str needs { Win, UI, std.Unsafe } {
+    let buf: Vec<u16> = []
+    for _ in 0..1024 { buf.push(0) }
+    let size: [u32; 1] = [2048]
+    if UI.get(USER, wide(PREFS), wide("PeerKey2"), 8, 0, mut buf.items.slice_mut(0, 1024), mut size) != 0 ||
+        size[0] > 2048 || size[0] % 2 != 0 { return "" }
+    let raw = seal(buf[..size[0].to_u64()/2], true)
+    if raw.len() != 65 { return "" }
+    let code = std.utf16.utf16_to_utf8_lossy(raw[..64])
+    if valid_code(code) { code } else { "" }
+}
+
+priv fn generate_key() -> str needs { Win } {
+    let raw: [u8; 32] = [0; 32]
+    if Win.random(0, mut raw, 32, 2) != 0 { return "" }
+    let digits = b"0123456789abcdef"
+    let b = std.bytes.Bytes.new()
+    for x in raw {
+        b.push_byte(digits[(x >> 4).to_u64()])
+        b.push_byte(digits[(x & 15).to_u64()])
+    }
+    b.to_str() ?? ""
+}
+
+// A temporary native edit control handles Unicode clipboard ownership.
+// Only read the clipboard after an explicit Paste key click.
+priv fn pair_device(h: u64, create: bool) -> bool needs { UI, Win, std.Unsafe } {
+    let edit = UI.create(0, wide("Edit"), wide(""), 0x40000080, 0, 0, 0, 0, h, 0, UI.module(0), 0)
+    if edit == 0 { return false }
+    defer { let _ = UI.destroy(edit) }
+    let code = ""
+    if create {
+        code = generate_key()
+        if !valid_code(code) || UI.text(edit, wide(code)) == 0 { return false }
+        let _ = UI.message(edit, 0xb1, 0, 64)
+        let _ = UI.message(edit, 0x301, 0, 0)
+    } else {
+        let _ = UI.message(edit, 0xc5, 65, 0)
+        let _ = UI.message(edit, 0x302, 0, 0)
+        let buf: [u16; 66] = [0; 66]
+        if UI.label(edit, mut buf, 66) != 64 { return false }
+        code = std.utf16.utf16_to_utf8_lossy(buf[..64])
+    }
+    if !valid_code(code) { return false }
+    let protected = seal(wide(code), false)
+    !protected.is_empty() && UI.set(USER, wide(PREFS), wide("PeerKey2"), 3, protected, (protected.len()*2).to_u32()) == 0
+}
+
+priv fn key_storage_check() -> bool needs { Win, std.Unsafe } {
+    let code = generate_key()
+    if !valid_code(code) { return false }
+    let sealed = seal(wide(code), false)
+    let plain = seal(sealed, true)
+    plain.len() == 65 && std.utf16.utf16_to_utf8_lossy(plain[..64]) == code
+}
+
+priv fn authentication_check() -> bool needs { Win } {
+    let code = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let data = envelope(code, "{}", 1700000000).into_vec()
+    let known: [u8; 32] = [70,203,38,199,65,70,181,253,144,254,122,164,161,18,118,201,168,185,207,76,66,76,133,239,123,21,75,44,236,121,10,218]
+    if data.len() != 46 || !same_tag(known, data[14..46]) { return false }
+    let seen: Vec<Receipt> = []
+    let other = generate_key()
+    if !valid_code(other) || accept_packet(other, mut seen, data, 1700000000) ||
+        accept_packet(code, mut seen, data, 1700000006) ||
+        accept_packet(code, mut seen, data, 1699999994) { return false }
+    data[12] = 0
+    if accept_packet(code, mut seen, data, 1700000000) { return false }
+    data[12] = 123
+    accept_packet(code, mut seen, data, 1700000000) && !accept_packet(code, mut seen, data, 1700000001)
+}
+
+test "pairing codes must be 64 lowercase hex characters" {
+    assert !valid_code("")
+    assert !valid_code("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeZ")
+    assert valid_code("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+}
