@@ -18,26 +18,26 @@
 
 Wake Dive recognizes the phrase on your computer without uploading audio. With **Voice Match** on, it also checks whether the voice sounds like yours. Once voice mode starts, Skydive handles the microphone and screen sharing.
 
-## Download Wake Dive 0.5.0
-
-> **The downloads below are version 0.5.0.** Leave network coordination off in this version. It accepts unsigned messages from the local network. The [0.5.1 fixes](https://github.com/altryne/wake-dive/pull/2), including device pairing, are available in the source on `main`.
+## Download Wake Dive 0.5.1
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 | **[Windows ZIP](https://github.com/altryne/wake-dive/releases/download/v0.5.0/WakeDive-0.5.0-windows-x64-unsigned.zip)** (unsigned) |
-| macOS 14+ on Apple Silicon | **[Mac DMG](https://github.com/altryne/wake-dive/releases/download/v0.5.0/WakeDive-0.5.0-arm64.dmg)** or [ZIP](https://github.com/altryne/wake-dive/releases/download/v0.5.0/WakeDive-0.5.0-arm64.zip) (signed and notarized) |
+| Windows x64 | **[Windows ZIP](https://github.com/altryne/wake-dive/releases/download/v0.5.1/WakeDive-0.5.1-windows-x64-unsigned.zip)** (unsigned) |
+| macOS 14+ on Apple Silicon | **[Mac DMG](https://github.com/altryne/wake-dive/releases/download/v0.5.1/WakeDive-0.5.1-arm64.dmg)** or [ZIP](https://github.com/altryne/wake-dive/releases/download/v0.5.1/WakeDive-0.5.1-arm64.zip) (signed and notarized) |
 
-[Release notes and known issues](https://github.com/altryne/wake-dive/releases/tag/v0.5.0) · [SHA-256 checksums](https://github.com/altryne/wake-dive/releases/download/v0.5.0/SHA256SUMS.txt)
+[Release notes and known issues](https://github.com/altryne/wake-dive/releases/tag/v0.5.1) · [SHA-256 checksums](https://github.com/altryne/wake-dive/releases/download/v0.5.1/SHA256SUMS.txt)
 
-## Set up Wake Dive 0.5.1 from source
+**Upgrading from 0.5.0?** Keep network coordination off until every computer is on 0.5.1. Then [pair your computers](#which-computer-answers) once. If you use just one computer, you can skip pairing.
 
-See [build instructions](#build-from-source) below. The following setup steps apply to 0.5.1.
+## Set up Wake Dive
 
 ### Windows x64
 
 1. Extract the entire ZIP and open `WakeDive.exe`. Keep both model files in the same folder as the app.
 2. Click the waveform in the system tray. If you chose a specific microphone before 0.5.1, select it again once. For first-time setup, choose **Train my voice**. Say “Hey Skydive” once. Choose **Train again** for two more samples.
 3. Choose **Test locally** and **Start listening** to try it without opening Skydive. When you’re ready, select **Voice + screen sharing** and start listening again. Approve the prompt with the account you trained. If Windows requires a different account, Wake Dive stays paused. You can still choose **Open Skydive only**. [More about Windows setup and privacy](windows/README.md).
+
+If listening stops, right-click the tray icon and open **Listening history**. It shows the last eight status changes until you quit. Wake Dive retries a disconnected microphone automatically. If Skydive still has the mic, end the voice conversation in Skydive to free it.
 
 ### macOS 14+ on Apple Silicon
 
@@ -49,11 +49,11 @@ Open Wake Dive in the menu bar and choose **Set up…** under **Voice Match**. R
 
 ### Which computer answers?
 
-Wake Dive favors the computer you?ve used most recently. A paused listener, a local test or an unfinished Voice Match setup won?t take priority over a working device.
+Wake Dive favors the computer you’ve used most recently. A paused listener, a local test or an unfinished Voice Match setup won’t take priority over a working device.
 
 **Pair your computers once after upgrading both to 0.5.1.** Earlier versions cannot join the group.
 
-1. Pause listening on Windows. Enable **Coordinate on my network** on the PC and **Power & Advanced ? Coordinate across devices on LAN** on the Mac.
+1. Pause listening on Windows. Enable **Coordinate on my network** on the PC and **Power & Advanced → Coordinate across devices on LAN** on the Mac.
 2. Choose **New key** on one computer. It copies a private group key to the clipboard. Transfer it privately to the other computer, copy it there and choose **Paste key**. Clear both clipboards afterward.
 3. Resume listening. Keep both clocks synchronized. If you replace the key, paste the new one on every other device.
 
@@ -67,7 +67,9 @@ Windows enables **Require Voice Match** by default. Automatic activation waits u
 
 The wake word model is just **60.9 KB**. The Windows and Mac apps in version 0.5 run it with the same engine, written in [Blood](https://github.com/anomalyco/blood).
 
-On an M4 Mac mini, the Blood engine processed 50 minutes of synthetic audio in **218 ms**. The original C++ engine took **336 ms**. That’s **35.2% less processing time** in the offline test. The test measures the wake word engine alone.
+In the original 0.5.0 benchmark on an M4 Mac mini, the Blood engine processed 50 minutes of synthetic audio in **218 ms**. The original C++ engine took **336 ms**. That’s **35.2% less processing time** in the offline test. The test measures the wake word engine alone.
+
+In 0.5.1, the Mac keeps Apple’s Accelerate FFT and native INT8 dot products. Windows uses packed weights for the detector, keeps the last two seconds of voice history in a rolling buffer and skips meter updates while the panel is hidden.
 
 [![Three tries to beat C++. Wake Dive went from 111.06 to 4.36 milliseconds of processing per minute of audio on the M4.](assets/blood-three-passes.gif)](BLOOD.md)
 
