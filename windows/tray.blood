@@ -219,6 +219,7 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
             }
         }
         if !lan_check(h) { return 19 }
+        if !resume_check(h, idle, active) { return 32 }
         return ui_check(h, p)
     }
     let v = profile()
@@ -401,29 +402,26 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
             }
         } else if a.connecting {
             if advance_voice(mut a.voice, now) is .Some(result) {
-                a.connecting = false
-                a.next_check = now + 2500
-                if result != 0 { a.enabled = false }
+                // Auto-wake set enabled from the user's resume preference.
+                // A failed handoff (e.g. a lock) must not erase that intent.
+                finish_voice(mut a, now)
                 display(mut a, voice_result(result))
-                if result != 0 { show_panel(h) }
+                if result != 0 && interactive() { show_panel(h) }
             }
         } else if a.enabled && now >= a.next_check {
             a.next_check = now + 1000
-            if !interactive() || mic_state(0, false) != 0 {
-                if !release_input(mut a, mut audio, mut engine) { return 2 }
-                display(mut a, "Waiting for an unlocked PC and free mic")
+            let hold = capture_hold(false)
+            if !hold.is_empty() {
+                if a.cap.mic != 0 && !release_input(mut a, mut audio, mut engine) { return 2 }
+                if a.status != hold { display(mut a, hold) }
             } else if a.cap.mic == 0 {
                 let .Some(device) = input_id(p, inputs()) else {
-                    a.enabled = false
-                    a.training = false
-                    display(mut a, "Refresh and reselect a microphone.")
+                    capture_interrupted(mut a, now, testing || p.mode == 2, "Waiting for the selected microphone.", "Refresh and reselect a microphone.")
                     continue
                 }
                 if !start(mut a.cap, device) {
                     if !release_input(mut a, mut audio, mut engine) { return 2 }
-                    a.enabled = false
-                    a.training = false
-                    display(mut a, "Cannot start mic. Check Windows access.")
+                    capture_interrupted(mut a, now, testing || p.mode == 2, "Cannot open mic. Retrying in 3 seconds.", "Cannot start mic. Check Windows access.")
                 } else {
                     a.last_buffer = now
                     if testing { display(mut a, "Local test  ·  Say “Hey Skydive”") }
@@ -435,17 +433,16 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
         if a.cap.mic != 0 {
             let header = a.cap.block + a.cap.head * STRIDE
             let done = (std.ffi.Ptr.from_raw<u32>(header + 24).read() & 1) != 0
-            if !interactive() || now > a.last_buffer + 2500 {
+            let unlocked = interactive()
+            if !unlocked || now > a.last_buffer + 2500 {
                 if !release_input(mut a, mut audio, mut engine) { return 2 }
-                display(mut a, "Waiting for desktop and microphone")
+                display(mut a, if unlocked { "Restarting stalled microphone..." } else { mic_hold(false, 0) })
                 continue
             }
             if done {
                 if !read_audio(mut a.cap, mut audio) {
                     if !release_input(mut a, mut audio, mut engine) { return 2 }
-                    a.enabled = false
-                    a.training = false
-                    display(mut a, "Input stopped. Check your microphone.")
+                    capture_interrupted(mut a, now, testing || p.mode == 2, "Mic interrupted. Retrying in 3 seconds.", "Input stopped. Check your microphone.")
                     continue
                 }
                 a.last_buffer = now
@@ -579,4 +576,71 @@ test "only an available automatic listener can win a dormant probe" {
     assert !eligible(true, true, false, false, p, 2)
     p.mode = 2
     assert !eligible(true, true, false, false, p, 3)
+}
+
+priv fn finish_voice(mut a: Panel, now: u64) {
+    a.connecting = false
+    a.next_check = now + 2500
+}
+
+// Empty means the capture loop can run.
+priv fn mic_hold(unlocked: bool, state: i32) -> str {
+    if !unlocked { return "PC locked. Listening resumes on unlock." }
+    if state == 2 { return "Skydive has the mic. End voice to resume." }
+    if state == 1 { return "Waiting for another app to release the mic." }
+    if state != 0 { return "Microphone unavailable. Checking again..." }
+    ""
+}
+
+priv fn capture_hold(report: bool) -> str needs { Win, std.Unsafe, std.sys.Stdio } {
+    if !interactive() { return mic_hold(false, 0) }
+    mic_hold(true, mic_state(0, report))
+}
+
+test "after unlock, distinguish active Skydive from a locked desktop and resume when idle" {
+    assert mic_hold(false, 0).contains("locked")
+    assert mic_hold(true, 2).contains("Skydive")
+    assert !mic_hold(true, 1).contains("Skydive")
+    assert !mic_hold(true, -1).is_empty()
+    assert mic_hold(true, 0).is_empty()
+}
+
+// Device loss must not turn an armed listener into a manual pause.
+// A one-shot test or enrollment must still stop on capture errors.
+priv fn retry_capture(enabled: bool, training: bool, testing: bool) -> bool {
+    enabled && !training && !testing
+}
+
+priv fn capture_interrupted(mut a: Panel, now: u64, testing: bool, waiting: str, failed: str) needs { UI } {
+    a.enabled = retry_capture(a.enabled, a.training, testing)
+    a.training = false
+    a.next_check = now + 3000
+    let message = if a.enabled { waiting } else { failed }
+    if a.status != message { display(mut a, message) }
+}
+
+test "a transient device failure preserves listening intent but never restarts a pause or training" {
+    assert retry_capture(true, false, false)
+    assert !retry_capture(false, false, false)
+    assert !retry_capture(true, true, false)
+    assert !retry_capture(true, false, true)
+}
+
+// Run on the hidden test window. Exercise the actual tray state changes
+// without opening the microphone, sending a key, or launching Skydive.
+priv fn resume_check(h: u64, idle: u64, active: u64) -> bool needs { UI } {
+    let a = Panel { h: h, idle: idle, active: active, status: "", enabled: true, connecting: true,
+        next_check: 0, last_buffer: 0, cap: empty_capture(), voice: new_voice() }
+    finish_voice(mut a, 100)
+    if a.connecting || !a.enabled || a.next_check != 2600 { return false }
+    display(mut a, mic_hold(false, 0))
+    display(mut a, mic_hold(true, 2))
+    if !a.enabled || !a.status.contains("Skydive") { return false }
+    capture_interrupted(mut a, 5000, false, "Retrying", "Stopped")
+    if !a.enabled || a.next_check != 8000 || a.status != "Retrying" { return false }
+    a.training = true
+    capture_interrupted(mut a, 8000, false, "Retrying", "Stopped")
+    if a.enabled || a.training || a.status != "Stopped" { return false }
+    finish_voice(mut a, 9000)
+    !a.enabled && !a.connecting
 }

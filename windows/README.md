@@ -28,7 +28,9 @@ Wake Dive protects the key with Windows DPAPI. WDV2 uses HMAC-SHA256 on UDP port
 For a one-shot check, quit any running copy and launch `WakeDive.exe test-local`. The panel listens for up to 45 seconds or one detection, then releases the microphone and restores the selected action. This check never starts Skydive or saves a training sample. With three enrolled samples and Voice Match enabled it also checks the speaker.
 
 - The app starts paused. Click **Pause listening** before changing devices or enrollment. The meter shows live input while listening. The listener waits when another app is recording or the desktop is locked.
-- **Resume when the mic is free** enables automatic rearming. Otherwise a successful wake leaves Wake Dive paused. **Start paused at sign-in** adds a current-user Run entry.
+- If the tray says **Skydive has the mic**, end voice mode in Skydive. If the conversation already ended, quit Skydive to release the microphone. Wake Dive checks again every second. It also waits while the PC is locked or another app is recording.
+- If your microphone disconnects, normal listening retries every three seconds. To switch inputs, pause listening first. Training and one-shot tests stop on device errors.
+- **Resume when the mic is free** returns to listening after an automatic wake, even if the handoff was interrupted. With it off, a wake leaves Wake Dive paused. **Start paused at sign-in** adds a current-user Run entry.
 - Voice mode uses a standard Windows administrator prompt to match Skydive on this PC. The elevated instance stays elevated until quit. Wake Dive checks the installed package, executable, foreground window and mic state before sending Ctrl+D once. Avoid changing focus during that handoff. Microphone ownership confirms capture only.
 - If two inputs share a name, choose the one with the matching endpoint suffix. If you chose a specific microphone before 0.5.1, select it again once after upgrading. Windows default needs no changes. On small displays, scroll the panel to reach the bottom controls.
 

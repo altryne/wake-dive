@@ -57,8 +57,9 @@ priv fn run() -> u8 needs { std.Unsafe, Win, UI, std.sys.Env, std.sys.Fs, std.sy
     }
     defer { Win.uninit() }
     if gui { return desktop(exe, mut engine, if args.is_empty() { "" } else { args[0] }) }
-    if !interactive() || mic_state(0, true) != 0 {
-        std.sys.Stdio.eprintln("Desktop locked, microphone busy or capture endpoint unavailable.")
+    let hold = capture_hold(true)
+    if !hold.is_empty() {
+        std.sys.Stdio.eprintln(hold)
         return 2
     }
     if args[0] == "probe" {

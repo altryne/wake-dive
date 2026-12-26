@@ -137,6 +137,8 @@ priv fn property_number(element: u64, slot: u64) -> i32 needs { std.Unsafe, Win 
 }
 
 // -1 = unavailable, 0 = idle, 1 = other recorder, 2 = target recording.
+// With no explicit target, identify Skydive by package and executable even
+// when the main window is hidden. Never treat an unknown owner as idle.
 // Skydive can select a different input from the Windows multimedia default.
 priv fn mic_state(target: u32, report: bool) -> i32 needs { std.Unsafe, Win, std.sys.Stdio } {
     let cls: [u32; 4] = [0xbcde0395, 0x467ce52f, 0x57c43d8e, 0x2e699192]
@@ -197,9 +199,8 @@ priv fn endpoint_state(device: u64, target: u32) -> i32 needs { std.Unsafe, Win 
         defer { release(ctrl[0]) }
         let pid = property_number(ctrl[0], 14)
         if pid > 0 && pid.to_u32() == Win.self_pid() { continue }
-        if pid > 0 && pid.to_u32() == target { return 2 }
+        if pid > 0 && (pid.to_u32() == target || (target == 0 && is_skydive(pid.to_u32()))) { return 2 }
         busy = 1
-        if target == 0 { return busy }
     }
     busy
 }
