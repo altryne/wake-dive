@@ -1,0 +1,60 @@
+namespace wakedive
+
+// Keep exactly 25 whole 80 ms buffers. Conversion and chronological
+// assembly happen only after a trigger, before releasing the input.
+priv struct RecentAudio {
+    bytes: Vec<u8> = []
+    next: u64 = 0
+    full: bool = false
+}
+
+priv fn append_audio(mut recent: RecentAudio, pcm: [u8]) {
+    assert pcm.len() == AUDIO
+    if recent.bytes.is_empty() { recent.bytes.resize_u8(64000, 0) }
+    for block in 0..AUDIO / 16 {
+        std.simd.i16x8.store(std.simd.i16x8.load(pcm, block * 16), mut recent.bytes, recent.next + block * 16)
+    }
+    recent.next += AUDIO
+    if recent.next == 64000 {
+        recent.next = 0
+        recent.full = true
+    }
+}
+
+priv fn clear_audio(mut recent: RecentAudio) needs { std.Unsafe } {
+    std.mem.volatile_zero(mut recent.bytes)
+    recent.next = 0
+    recent.full = false
+}
+
+priv fn recent_samples(recent: RecentAudio) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity(32000)
+    if recent.full { remember(mut out, recent.bytes[recent.next..recent.bytes.len()]) }
+    remember(mut out, recent.bytes[..recent.next])
+    out
+}
+
+test "voice history matches the original before, at and after wrap and reset" {
+    provide { std.Unsafe } {
+        let recent = RecentAudio {}
+        let old: Vec<i16> = []
+        let pcm: Vec<u8> = []
+        pcm.resize_u8(AUDIO, 0)
+        for i in 0..57 {
+            for j in 0..AUDIO { pcm[j] = ((i * 23 + j * 7) % 256).to_u8() }
+            append_audio(mut recent, pcm)
+            remember(mut old, pcm)
+            if i == 0 || i == 23 || i == 24 || i == 25 || i == 49 || i == 51 || i == 56 {
+                let sample = recent_samples(recent)
+                assert sample.len() == old.len()
+                for j in 0..old.len() { assert sample[j] == old[j] }
+            }
+            if i == 51 {
+                clear_audio(mut recent)
+                forget(mut old)
+                assert recent_samples(recent).is_empty()
+                for byte in recent.bytes { assert byte == 0 }
+            }
+        }
+    }
+}

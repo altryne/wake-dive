@@ -13,7 +13,7 @@ priv struct Panel {
     cap: Capture
     voice: Voice
     training: bool = false
-    clip: Vec<i16> = []
+    clip: RecentAudio = RecentAudio {}
 }
 
 priv fn empty_capture() -> Capture {
@@ -65,7 +65,7 @@ priv fn display(mut a: Panel, status: str) needs { UI } {
 }
 
 priv fn release_input(mut a: Panel, mut audio: Vec<u8>, mut engine: wake.Engine) -> bool needs { UI, Win, std.Unsafe } {
-    forget(mut a.clip)
+    clear_audio(mut a.clip)
     let ok = stop(a.cap)
     a.cap = empty_capture()
     std.mem.volatile_zero(mut audio)
@@ -474,9 +474,10 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
                     continue
                 }
                 a.last_buffer = now
-                let strength = level(audio)
-                if Win.visible(h) != 0 { let _ = send(h, 203, 0x402, strength, 0) }
-                remember(mut a.clip, audio)
+                let visible = Win.visible(h) != 0
+                let strength = if visible || testing { level(audio) } else { 0 }
+                if visible { let _ = send(h, 203, 0x402, strength, 0) }
+                append_audio(mut a.clip, audio)
                 let result = wake.process(mut engine, audio, p.cutoff.to_f32() / 100.0, true)
                 if testing {
                     buffers += 1
@@ -487,7 +488,9 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
                     }
                     if result.triggered {
                         let check = p.match_voice && v.count >= 3
-                        let clip = trim_voice(a.clip)
+                        let recent = recent_samples(a.clip)
+                        let clip = trim_voice(recent)
+                        forget(mut recent)
                         if !release_input(mut a, mut audio, mut engine) { return 2 }
                         let ok = !check || verified(v, embedding(exe, clip), p.sensitivity)
                         std.mem.volatile_zero_slice(mut clip)
@@ -502,8 +505,10 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
                     continue
                 }
                 if result.triggered {
-                    let clip = trim_voice(a.clip)
-                    let peak = wake.peer_db(a.clip)
+                    let recent = recent_samples(a.clip)
+                    let clip = trim_voice(recent)
+                    let peak = wake.peer_db(recent)
+                    forget(mut recent)
                     if !release_input(mut a, mut audio, mut engine) { return 2 }
                     let coordinate = !a.training && p.mode != 2 && lan.sock != NO_SOCKET
                     if coordinate {
@@ -548,7 +553,12 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
             }
         }
         let handles: [u64; 1] = [a.cap.event]
-        let timeout: u32 = if a.connecting || lan.armed { 40 } else if a.enabled { 200 } else { 0xffffffff }
+        // When the mic is held or disconnected, wake at the next scheduled
+        // check. Messages and input events still interrupt this wait.
+        let timeout: u32 = if a.connecting || lan.armed { 40 }
+            else if a.enabled && a.cap.mic == 0 && !testing && a.next_check > now {
+                std.num.min(3000u64, a.next_check - now).to_u32()
+            } else if a.enabled { 200 } else { 0xffffffff }
         let _ = UI.wait(if a.cap.event == 0 { 0 } else { 1 }, handles, timeout, 0x4ff, 4)
     }
     resolve(mut lan, false)
