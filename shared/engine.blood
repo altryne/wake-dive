@@ -106,7 +106,7 @@ priv fn process_with_fft(mut e: Engine, pcm: [u8], cutoff: f32, run: bool, trans
             continue
         }
         if ready {
-            let raw = infer(mut e.net)
+            let raw = infer_sdot(mut e.net)
             if push(mut e.decision, raw) { result.triggered = true }
             result.count += 1
             result.raw = raw

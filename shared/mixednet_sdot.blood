@@ -1,0 +1,106 @@
+namespace wake
+
+// The macOS Accelerate callback pairs with signed byte dot products.
+// Keep the same model, channel scales and streaming state as the
+// pre-widened path used with the built-in FFT.
+// The pinned INT8 model bounds each sum by 16,384 times the filter
+// width. Vectorize dense dot products, including the first layer's tail.
+@inline(always)
+@overflow(wrap)
+priv fn dot(a: [i8], b: [i8]) -> i32 {
+    let lanes = std.simd.i32x4.splat(0)
+    let i: u64 = 0
+    while i + 16 <= a.len() {
+        lanes = std.simd.i8x16.sdot(lanes, std.simd.i8x16.load_slice(a, i), std.simd.i8x16.load_slice(b, i))
+        i += 16
+    }
+    let sum = std.simd.i32x4.reduce_add(lanes)
+    while i < a.len() {
+        sum += a[i].to_i32() * b[i].to_i32()
+        i += 1
+    }
+    sum
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn slide(mut history: [i8], input: [i8]) {
+    let keep = history.len() - input.len()
+    for i in 0..keep { history[i] = history[input.len() + i] }
+    for i in 0..input.len() { history[keep + i] = input[i] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dense(input: [i8], weights: [i8], q: [i32], mut output: [i8]) {
+    let n = input.len()
+    for c in 0..output.len() {
+        let base = 3 + c * 4
+        let acc = q[base] + dot(input, weights[c*n..c*n+n])
+        output[c] = requantize(acc, q, base)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn depth(mut history: [i8], input: [i8], weights: [i8], q: [i32], mut output: [i8]) {
+    slide(mut history, input)
+    let sums: [i32; 64] = [0; 64]
+    let width = input.len()
+    for k in 0..(history.len() / width) {
+        let i = k * width
+        for c in 0..width {
+            sums[c] += history[i + c].to_i32() * weights[i + c].to_i32()
+        }
+    }
+    for c in 0..width {
+        let base = 3 + c * 4
+        output[c] = requantize(q[base] + sums[c], q, base)
+    }
+}
+
+// Slice boundaries follow layer_from in the pinned model. Exposing fixed
+// widths lets LLVM unroll the 32/64-byte dots and vectorize across channels.
+// Pointwise layers consume their inputs directly, with no history copy.
+priv fn infer_sdot(mut net: Network) -> f32 {
+    let a: [i8; 64] = [0; 64]
+    let b: [i8; 64] = [0; 64]
+    let out: [i8; 1] = [0]
+    slide(mut net.history[..200], net.features)
+    dense(net.history[..200], net.weights[..6400], net.params[..131], mut a[..32])
+    depth(mut net.history[200..360], a[..32], net.weights[6400..6560], net.params[131..262], mut b[..32])
+    dense(b[..32], net.weights[6560..8608], net.params[262..521], mut a)
+    depth(mut net.history[360..1064], a, net.weights[8608..9312], net.params[521..780], mut b)
+    dense(b, net.weights[9312..13408], net.params[780..1039], mut a)
+    depth(mut net.history[1064..2024], a, net.weights[13408..14368], net.params[1039..1298], mut b)
+    dense(b, net.weights[14368..18464], net.params[1298..1557], mut a)
+    depth(mut net.history[2024..3496], a, net.weights[18464..19936], net.params[1557..1816], mut b)
+    dense(b, net.weights[19936..24032], net.params[1816..2075], mut a)
+    slide(mut net.history[3496..], a)
+    dense(net.history[3496..], net.weights[24032..], net.params[2075..], mut out)
+    net.logistic[(out[0].to_i32() + 128).to_u64()]
+}
+
+test "packed and signed byte inference agree on scores and streaming state" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("Models/hey_skydive.tflite")?
+        let .Some(packed) = network(data) else { assert false
+            return
+        }
+        let .Some(bytes) = network(data) else { assert false
+            return
+        }
+        for step_id in 0..96 {
+            for i in 0..120 {
+                let n = step_id * 120 + i
+                let x: i8 = if step_id == 0 { -128 } else if step_id == 1 { 127 }
+                    else { ((n * n * 37 + n * 7919) % 251).to_i8() }
+                packed.features[i] = x
+                bytes.features[i] = x
+            }
+            let score = infer(mut packed)
+            assert infer_sdot(mut bytes) == score
+            for k in 0..4584 { assert packed.history[k] == bytes.history[k] }
+        }
+    }
+}
