@@ -25,6 +25,8 @@ Wake Dive protects the key with Windows DPAPI. WDV2 uses HMAC-SHA256 on UDP port
 
 ## Operating the tray
 
+Right-click the tray icon and open **Listening history** to see the last eight status changes, newest first. Times are local (MM/DD, 24-hour clock). This history holds only times and status messages in memory and disappears when Wake Dive quits.
+
 For a one-shot check, quit any running copy and launch `WakeDive.exe test-local`. The panel listens for up to 45 seconds or one detection, then releases the microphone and restores the selected action. This check never starts Skydive or saves a training sample. With three enrolled samples and Voice Match enabled it also checks the speaker.
 
 - The app starts paused. Click **Pause listening** before changing devices or enrollment. The meter shows live input while listening. The listener waits when another app is recording or the desktop is locked.

@@ -20,7 +20,7 @@ Package {
             "CreateWindowExW", "DestroyWindow", "ShowWindow", "GetDlgItem",
             "EnableWindow", "SetWindowTextW", "SendMessageW", "PostMessageW",
             "DefWindowProcW", "PeekMessageW", "IsDialogMessageW", "TranslateMessage",
-            "DispatchMessageW", "MsgWaitForMultipleObjectsEx", "GetTickCount64", "Shell_NotifyIconW",
+            "DispatchMessageW", "MsgWaitForMultipleObjectsEx", "GetTickCount64", "GetLocalTime", "Shell_NotifyIconW",
             "RegisterWindowMessageW", "CreateIcon", "DestroyIcon", "CreateFontW",
             "DeleteObject", "CreatePopupMenu", "AppendMenuW", "GetCursorPos",
             "TrackPopupMenu", "DestroyMenu", "MessageBoxW", "AdjustWindowRectEx",

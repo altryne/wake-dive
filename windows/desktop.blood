@@ -51,6 +51,7 @@ extern service UI {
     fn font(height: i32, width: i32, angle: i32, rotation: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, precision: u32, clip: u32, quality: u32, pitch: u32, @ptr family: [u16]) -> u64 = "CreateFontW"
     fn delete(obj: u64) -> i32 = "DeleteObject"
     fn popup() -> u64 = "CreatePopupMenu"
+    fn local_time(@ptr mut value: [u16]) = "GetLocalTime"
     fn add(menu: u64, flags: u32, id: u64, @ptr label: [u16]) -> i32 = "AppendMenuW"
     fn position(@ptr mut point: [i32]) -> i32 = "GetCursorPos"
     fn track(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, owner: u64, rect: u64) -> u32 = "TrackPopupMenu"
@@ -227,10 +228,26 @@ priv fn tray_icon(h: u64, icon: u64, op: u32, status: str) -> bool needs { UI } 
     UI.notify(op, data) != 0
 }
 
-priv fn tray_menu(h: u64, listening: bool) -> u64 needs { Win, UI } {
+priv fn add_history(menu: u64, history: [str]) -> bool needs { UI } {
+    let sub = UI.popup()
+    if sub == 0 { return false }
+    for i in 0..history.len() {
+        if UI.add(sub, 1, 0, wide(history[history.len() - 1 - i])) == 0 {
+            let _ = UI.drop_menu(sub)
+            return false
+        }
+    }
+    // DestroyMenu on the parent also destroys attached submenus.
+    if UI.add(menu, 0x10, sub, wide("Listening history")) != 0 { return true }
+    let _ = UI.drop_menu(sub)
+    false
+}
+
+priv fn tray_menu(h: u64, listening: bool, history: [str]) -> u64 needs { Win, UI } {
     let menu = UI.popup()
     defer { let _ = UI.drop_menu(menu) }
     let _ = UI.add(menu, 0, 110, wide("Wake Dive settings"))
+    let _ = add_history(menu, history)
     let _ = UI.add(menu, 0, 101, wide(if listening { "Pause listening" } else { "Start listening" }))
     let _ = UI.add(menu, 0, 102, wide("Wake Skydive (voice + screen sharing)"))
     let _ = UI.add(menu, 0x800, 0, wide(""))

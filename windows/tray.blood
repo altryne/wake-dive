@@ -5,6 +5,7 @@ priv struct Panel {
     idle: u64
     active: u64
     status: str
+    history: Vec<str> = []
     enabled: bool
     connecting: bool
     next_check: u64
@@ -24,7 +25,34 @@ priv fn show_panel(h: u64) needs { Win, UI } {
     let _ = Win.focus(h)
 }
 
+priv fn two_digits(value: u16) -> str {
+    if value < 10 { "0$value" } else { "$value" }
+}
+
+priv fn remember_status(mut history: Vec<str>, time: [u16; 8], status: str) {
+    if history.len() >= 8 { let _ = history.remove(0) ?? { return } }
+    let date = "${two_digits(time[1])}/${two_digits(time[3])}"
+    let clock = "${two_digits(time[4])}:${two_digits(time[5])}:${two_digits(time[6])}"
+    history.push("$date $clock  $status")
+}
+
+test "listening history keeps eight local timestamps across midnight" {
+    let history: Vec<str> = []
+    for i in 0..9 {
+        remember_status(mut history, [2026, 12, 5, 25, 23, 59, 51 + i.to_u16(), 0], "Lost input")
+    }
+    remember_status(mut history, [2026, 12, 6, 26, 0, 0, 2, 0], "Listening")
+    assert history.len() == 8
+    assert history[0] == "12/25 23:59:53  Lost input"
+    assert history[7] == "12/26 00:00:02  Listening"
+}
+
 priv fn display(mut a: Panel, status: str) needs { UI } {
+    if a.status != status {
+        let time: [u16; 8] = [0; 8]
+        UI.local_time(mut time)
+        remember_status(mut a.history, time, status)
+    }
     a.status = status.clone()
     caption(a.h, 202, status)
     let on = a.enabled || a.connecting
@@ -280,7 +308,7 @@ priv fn desktop(exe: str, mut engine: wake.Engine, command: str) -> u8 needs { s
                 continue
             }
             if id == 120 {
-                if msg[3] == 0x205 { id = tray_menu(h, a.enabled || a.connecting) }
+                if msg[3] == 0x205 { id = tray_menu(h, a.enabled || a.connecting, a.history) }
                 else if msg[3] == 0x202 { id = 110 }
                 else { continue }
             }
@@ -635,6 +663,12 @@ priv fn resume_check(h: u64, idle: u64, active: u64) -> bool needs { UI } {
     if a.connecting || !a.enabled || a.next_check != 2600 { return false }
     display(mut a, mic_hold(false, 0))
     display(mut a, mic_hold(true, 2))
+    display(mut a, mic_hold(true, 2))
+    if a.history.len() != 2 || !a.history[0].contains("locked") || !a.history[1].contains("Skydive") { return false }
+    let menu = UI.popup()
+    if menu == 0 { return false }
+    defer { let _ = UI.drop_menu(menu) }
+    if !add_history(menu, a.history) { return false }
     if !a.enabled || !a.status.contains("Skydive") { return false }
     capture_interrupted(mut a, 5000, false, "Retrying", "Stopped")
     if !a.enabled || a.next_check != 8000 || a.status != "Retrying" { return false }
