@@ -124,11 +124,15 @@ priv fn layer_from(data: [u8], op: u64, channels: u64, depthwise: bool, split: b
 priv fn network(data: [u8]) -> Option<Network> {
     if !supported(data) { return .None }
     let net = Network {
-        weights: [0; 25120], params: [0; 2082], history: [-128; 4584],
-        features: [-128; 120], logistic: [0.0; 256]
+        weights: [0; 25120], w16: [0; 25376], params: [0; 2082],
+        q_zero: [0; 10], q_bias: [0; 513], q_mul: [0; 513],
+        q_nudge: [0; 513], q_shift: [0; 513],
+        history: [-128; 4584], features: [-128; 120], logistic: [0.0; 256]
     }
     let w: u64 = 0
+    let w16_i: u64 = 0
     let p: u64 = 0
+    let q_i: u64 = 0
     let ops: [u64; 10] = [0, 1, 2, 3, 5, 6, 8, 9, 10, 11]
     let widths: [u64; 10] = [32, 32, 64, 64, 64, 64, 64, 64, 64, 1]
     for i in 0..10 {
@@ -137,12 +141,33 @@ priv fn network(data: [u8]) -> Option<Network> {
             net.weights[w] = x
             w += 1
         }
+        if i == 0 {
+            for r in 0..32 {
+                for c in 0..200 { net.w16[r * 208 + c] = layer.weights[r * 200 + c].to_i16() }
+                for c in 200..208 { net.w16[r * 208 + c] = 0 }
+            }
+            w16_i = 6656
+        } else {
+            for x in layer.weights {
+                net.w16[w16_i] = x.to_i16()
+                w16_i += 1
+            }
+        }
+        net.q_zero[i] = layer.params[0]
+        for c in 0..widths[i] {
+            let b = 3 + c * 4
+            net.q_bias[q_i] = layer.params[b]
+            net.q_mul[q_i] = layer.params[b + 1]
+            net.q_nudge[q_i] = layer.params[b + 2]
+            net.q_shift[q_i] = layer.params[b + 3]
+            q_i += 1
+        }
         for x in layer.params {
             net.params[p] = x
             p += 1
         }
     }
-    assert w == net.weights.len() && p == net.params.len()
+    assert w == net.weights.len() && w16_i == net.w16.len() && p == net.params.len() && q_i == 513
     let logit = tensor(data, 89)
     for j in 0..256 {
         let x = (j.to_i32() - 128 - logit.zero).to_f64() * scale(data, logit, 0)

@@ -7,12 +7,19 @@ priv struct Layer {
     params: Vec<i32>
 }
 
-// Fixed layout also lets Swift own the entire stream across synchronous
-// calls. No Blood heap allocation survives an exported call.
+// Fixed layout lets host own the entire stream across synchronous calls.
+// w16 stores pre-widened i16 weights (with layer 0 padded 200 -> 208 per row
+// to remove the scalar tail); q_* stores quantization params in SoA layout.
 @repr(C)
 pub struct Network {
     weights: [i8; 25120]
+    w16: [i16; 25376]
     params: [i32; 2082]
+    q_zero: [i32; 10]
+    q_bias: [i32; 513]
+    q_mul: [i32; 513]
+    q_nudge: [i32; 513]
+    q_shift: [i32; 513]
     history: [i8; 4584]
     features: [i8; 120]
     logistic: [f32; 256]
@@ -25,8 +32,6 @@ priv fn blank(n: u64) -> Vec<i8> {
 }
 
 // Per-channel fixed-point multiplier with TFLite's two rounding operations.
-// The first rounding breaks ties toward +infinity. The second breaks
-// ties away from zero, so subtract one from the nudge for negative inputs.
 @inline(always)
 @overflow(wrap)
 priv fn requantize(acc: i32, q: [i32], base: u64) -> i8 {
@@ -36,82 +41,238 @@ priv fn requantize(acc: i32, q: [i32], base: u64) -> i8 {
     std.num.clamp(rounded + q[0], -128, 127).to_i8()
 }
 
-// The pinned INT8 model bounds each sum by 16,384 times the filter
-// width. Vectorize dense dot products, including the first layer's tail.
 @inline(always)
 @overflow(wrap)
-priv fn dot(a: [i8], b: [i8]) -> i32 {
-    let lanes = std.simd.i32x4.splat(0)
-    let i: u64 = 0
-    while i + 16 <= a.len() {
-        lanes = std.simd.i8x16.sdot(lanes, std.simd.i8x16.load_slice(a, i), std.simd.i8x16.load_slice(b, i))
-        i += 16
+priv fn requant_soa(acc: i32, mul: i32, nudge: i32, shift: i32, zero: i32) -> i8 {
+    let product = acc.to_i64() * mul.to_i64()
+    let high = ((product + 1073741824) >> 31).to_i32()
+    let rounded = (high + nudge + (high >> 31)) >> shift
+    std.num.clamp(rounded + zero, -128, 127).to_i8()
+}
+
+@inline(always)
+@overflow(trap)
+priv fn slide_200_120(mut h: [i8; 4584], f: [i8; 120]) {
+    std.simd.i8x32.store_slice(std.simd.i8x32.load_slice(h, 120), mut h, 0)
+    std.simd.i8x32.store_slice(std.simd.i8x32.load_slice(h, 152), mut h, 32)
+    std.simd.i8x16.store_slice(std.simd.i8x16.load_slice(h, 184), mut h, 64)
+    std.simd.i8x32.store_slice(std.simd.i8x32.load_slice(f, 0), mut h, 80)
+    std.simd.i8x32.store_slice(std.simd.i8x32.load_slice(f, 32), mut h, 112)
+    std.simd.i8x32.store_slice(std.simd.i8x32.load_slice(f, 64), mut h, 144)
+    std.simd.i8x16.store_slice(std.simd.i8x16.load_slice(f, 96), mut h, 176)
+    for i in 0..8 { h[192 + i] = f[112 + i] }
+}
+
+@inline(always)
+@overflow(trap)
+priv fn slide_32(mut h: [i8; 4584], base: u64, keep_chunks: u64, inp: [i8; 64]) {
+    for k in 0..keep_chunks {
+        let off = base + k * 32
+        std.simd.i8x32.store_slice(std.simd.i8x32.load_slice(h, off + 32), mut h, off)
     }
-    let sum = std.simd.i32x4.reduce_add(lanes)
-    while i < a.len() {
-        sum += a[i].to_i32() * b[i].to_i32()
-        i += 1
+    let tail = base + keep_chunks * 32
+    std.simd.i8x32.store_slice(std.simd.i8x32.load_slice(inp, 0), mut h, tail)
+}
+
+@inline(always)
+@overflow(trap)
+priv fn slide_64(mut h: [i8; 4584], base: u64, keep_taps: u64, inp: [i8; 64]) {
+    for k in 0..keep_taps {
+        let off = base + k * 64
+        std.simd.i8x32.store_slice(std.simd.i8x32.load_slice(h, off + 64), mut h, off)
+        std.simd.i8x32.store_slice(std.simd.i8x32.load_slice(h, off + 96), mut h, off + 32)
     }
-    sum
+    let tail = base + keep_taps * 64
+    std.simd.i8x32.store_slice(std.simd.i8x32.load_slice(inp, 0), mut h, tail)
+    std.simd.i8x32.store_slice(std.simd.i8x32.load_slice(inp, 32), mut h, tail + 32)
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn slide(mut history: [i8], input: [i8]) {
-    let keep = history.len() - input.len()
-    for i in 0..keep { history[i] = history[input.len() + i] }
-    for i in 0..input.len() { history[keep + i] = input[i] }
+priv fn dot208(
+    x0: simd<i16, 16>, x1: simd<i16, 16>, x2: simd<i16, 16>, x3: simd<i16, 16>,
+    x4: simd<i16, 16>, x5: simd<i16, 16>, x6: simd<i16, 16>, x7: simd<i16, 16>,
+    x8: simd<i16, 16>, x9: simd<i16, 16>, x10: simd<i16, 16>, x11: simd<i16, 16>,
+    x12: simd<i16, 16>, w: [i16; 25376], off: u64
+) -> i32 {
+    let s0 = std.simd.i16x16.madd(x0, std.simd.i16x16.load_slice(w, off))
+           + std.simd.i16x16.madd(x1, std.simd.i16x16.load_slice(w, off + 16))
+           + std.simd.i16x16.madd(x2, std.simd.i16x16.load_slice(w, off + 32))
+           + std.simd.i16x16.madd(x3, std.simd.i16x16.load_slice(w, off + 48))
+    let s1 = std.simd.i16x16.madd(x4, std.simd.i16x16.load_slice(w, off + 64))
+           + std.simd.i16x16.madd(x5, std.simd.i16x16.load_slice(w, off + 80))
+           + std.simd.i16x16.madd(x6, std.simd.i16x16.load_slice(w, off + 96))
+           + std.simd.i16x16.madd(x7, std.simd.i16x16.load_slice(w, off + 112))
+    let s2 = std.simd.i16x16.madd(x8, std.simd.i16x16.load_slice(w, off + 128))
+           + std.simd.i16x16.madd(x9, std.simd.i16x16.load_slice(w, off + 144))
+           + std.simd.i16x16.madd(x10, std.simd.i16x16.load_slice(w, off + 160))
+           + std.simd.i16x16.madd(x11, std.simd.i16x16.load_slice(w, off + 176))
+           + std.simd.i16x16.madd(x12, std.simd.i16x16.load_slice(w, off + 192))
+    std.simd.i32x8.reduce_add(s0 + s1 + s2)
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn dense(input: [i8], weights: [i8], q: [i32], mut output: [i8]) {
-    let n = input.len()
-    for c in 0..output.len() {
-        let base = 3 + c * 4
-        let acc = q[base] + dot(input, weights[c*n..c*n+n])
-        output[c] = requantize(acc, q, base)
+priv fn dense200_32(net: Network, mut out: [i8; 64]) {
+    let x0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, 0))
+    let x1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, 16))
+    let x2 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, 32))
+    let x3 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, 48))
+    let x4 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, 64))
+    let x5 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, 80))
+    let x6 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, 96))
+    let x7 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, 112))
+    let x8 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, 128))
+    let x9 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, 144))
+    let x10 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, 160))
+    let x11 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, 176))
+    let x12 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, 192))
+    let zero = net.q_zero[0]
+    for g in 0..8 {
+        let c = g * 4
+        let d0 = net.q_bias[c] + dot208(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, net.w16, c * 208)
+        let d1 = net.q_bias[c + 1] + dot208(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, net.w16, (c + 1) * 208)
+        let d2 = net.q_bias[c + 2] + dot208(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, net.w16, (c + 2) * 208)
+        let d3 = net.q_bias[c + 3] + dot208(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, net.w16, (c + 3) * 208)
+        out[c] = requant_soa(d0, net.q_mul[c], net.q_nudge[c], net.q_shift[c], zero)
+        out[c + 1] = requant_soa(d1, net.q_mul[c + 1], net.q_nudge[c + 1], net.q_shift[c + 1], zero)
+        out[c + 2] = requant_soa(d2, net.q_mul[c + 2], net.q_nudge[c + 2], net.q_shift[c + 2], zero)
+        out[c + 3] = requant_soa(d3, net.q_mul[c + 3], net.q_nudge[c + 3], net.q_shift[c + 3], zero)
     }
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn depth(mut history: [i8], input: [i8], weights: [i8], q: [i32], mut output: [i8]) {
-    slide(mut history, input)
+priv fn dense32_64(inp: [i8; 64], net: Network, woff: u64, qoff: u64, zero: i32, mut out: [i8; 64]) {
+    let x0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(inp, 0))
+    let x1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(inp, 16))
+    for g in 0..16 {
+        let c = g * 4
+        let a0 = std.simd.i16x16.madd(x0, std.simd.i16x16.load_slice(net.w16, woff + c * 32))
+               + std.simd.i16x16.madd(x1, std.simd.i16x16.load_slice(net.w16, woff + c * 32 + 16))
+        let a1 = std.simd.i16x16.madd(x0, std.simd.i16x16.load_slice(net.w16, woff + c * 32 + 32))
+               + std.simd.i16x16.madd(x1, std.simd.i16x16.load_slice(net.w16, woff + c * 32 + 48))
+        let a2 = std.simd.i16x16.madd(x0, std.simd.i16x16.load_slice(net.w16, woff + c * 32 + 64))
+               + std.simd.i16x16.madd(x1, std.simd.i16x16.load_slice(net.w16, woff + c * 32 + 80))
+        let a3 = std.simd.i16x16.madd(x0, std.simd.i16x16.load_slice(net.w16, woff + c * 32 + 96))
+               + std.simd.i16x16.madd(x1, std.simd.i16x16.load_slice(net.w16, woff + c * 32 + 112))
+        let qc = qoff + c
+        out[c] = requant_soa(net.q_bias[qc] + std.simd.i32x8.reduce_add(a0), net.q_mul[qc], net.q_nudge[qc], net.q_shift[qc], zero)
+        out[c + 1] = requant_soa(net.q_bias[qc + 1] + std.simd.i32x8.reduce_add(a1), net.q_mul[qc + 1], net.q_nudge[qc + 1], net.q_shift[qc + 1], zero)
+        out[c + 2] = requant_soa(net.q_bias[qc + 2] + std.simd.i32x8.reduce_add(a2), net.q_mul[qc + 2], net.q_nudge[qc + 2], net.q_shift[qc + 2], zero)
+        out[c + 3] = requant_soa(net.q_bias[qc + 3] + std.simd.i32x8.reduce_add(a3), net.q_mul[qc + 3], net.q_nudge[qc + 3], net.q_shift[qc + 3], zero)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dot64(x0: simd<i16, 16>, x1: simd<i16, 16>, x2: simd<i16, 16>, x3: simd<i16, 16>, w: [i16; 25376], off: u64) -> i32 {
+    let s0 = std.simd.i16x16.madd(x0, std.simd.i16x16.load_slice(w, off))
+           + std.simd.i16x16.madd(x1, std.simd.i16x16.load_slice(w, off + 16))
+    let s1 = std.simd.i16x16.madd(x2, std.simd.i16x16.load_slice(w, off + 32))
+           + std.simd.i16x16.madd(x3, std.simd.i16x16.load_slice(w, off + 48))
+    std.simd.i32x8.reduce_add(s0 + s1)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dense64_64(inp: [i8; 64], net: Network, woff: u64, qoff: u64, zero: i32, mut out: [i8; 64]) {
+    let x0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(inp, 0))
+    let x1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(inp, 16))
+    let x2 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(inp, 32))
+    let x3 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(inp, 48))
+    for g in 0..16 {
+        let c = g * 4
+        let d0 = net.q_bias[qoff + c] + dot64(x0, x1, x2, x3, net.w16, woff + c * 64)
+        let d1 = net.q_bias[qoff + c + 1] + dot64(x0, x1, x2, x3, net.w16, woff + c * 64 + 64)
+        let d2 = net.q_bias[qoff + c + 2] + dot64(x0, x1, x2, x3, net.w16, woff + c * 64 + 128)
+        let d3 = net.q_bias[qoff + c + 3] + dot64(x0, x1, x2, x3, net.w16, woff + c * 64 + 192)
+        let qc = qoff + c
+        out[c] = requant_soa(d0, net.q_mul[qc], net.q_nudge[qc], net.q_shift[qc], zero)
+        out[c + 1] = requant_soa(d1, net.q_mul[qc + 1], net.q_nudge[qc + 1], net.q_shift[qc + 1], zero)
+        out[c + 2] = requant_soa(d2, net.q_mul[qc + 2], net.q_nudge[qc + 2], net.q_shift[qc + 2], zero)
+        out[c + 3] = requant_soa(d3, net.q_mul[qc + 3], net.q_nudge[qc + 3], net.q_shift[qc + 3], zero)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn depth32(mut net: Network, inp: [i8; 64], mut out: [i8; 64]) {
+    slide_32(mut net.history, 200, 4, inp)
+    // 5 taps; sum 2 taps at a time in i16 (|2 * 128 * 127| = 32512 <= 32767).
+    let zero = net.q_zero[1]
+    for c in 0..32 {
+        let p0 = net.history[200 + c].to_i16() * net.w16[6656 + c]
+               + net.history[232 + c].to_i16() * net.w16[6688 + c]
+        let p1 = net.history[264 + c].to_i16() * net.w16[6720 + c]
+               + net.history[296 + c].to_i16() * net.w16[6752 + c]
+        let p2 = net.history[328 + c].to_i16() * net.w16[6784 + c]
+        let acc = net.q_bias[32 + c] + p0.to_i32() + p1.to_i32() + p2.to_i32()
+        out[c] = requant_soa(acc, net.q_mul[32 + c], net.q_nudge[32 + c], net.q_shift[32 + c], zero)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn depth64(mut net: Network, hbase: u64, wbase: u64, taps: u64, qoff: u64, zero: i32, inp: [i8; 64], mut out: [i8; 64]) {
+    slide_64(mut net.history, hbase, taps - 1, inp)
     let sums: [i32; 64] = [0; 64]
-    let width = input.len()
-    for k in 0..(history.len() / width) {
-        let i = k * width
-        for c in 0..width {
-            sums[c] += history[i + c].to_i32() * weights[i + c].to_i32()
+    let k: u64 = 0
+    while k + 1 < taps {
+        let hi0 = hbase + k * 64
+        let wi0 = wbase + k * 64
+        for c in 0..64 {
+            let p = net.history[hi0 + c].to_i16() * net.w16[wi0 + c]
+                  + net.history[hi0 + 64 + c].to_i16() * net.w16[wi0 + 64 + c]
+            sums[c] += p.to_i32()
         }
+        k += 2
     }
-    for c in 0..width {
-        let base = 3 + c * 4
-        output[c] = requantize(q[base] + sums[c], q, base)
+    let hi = hbase + k * 64
+    let wi = wbase + k * 64
+    for c in 0..64 {
+        let p = net.history[hi + c].to_i16() * net.w16[wi + c]
+        let qc = qoff + c
+        out[c] = requant_soa(net.q_bias[qc] + sums[c] + p.to_i32(), net.q_mul[qc], net.q_nudge[qc], net.q_shift[qc], zero)
     }
 }
 
-// Slice boundaries follow layer_from in the pinned model. Exposing fixed
-// widths lets LLVM unroll the 32/64-byte dots and vectorize across channels.
-// Pointwise layers consume their inputs directly, with no history copy.
+@inline(always)
+@overflow(wrap)
+priv fn dense1088_1(net: Network) -> i8 {
+    let s0 = std.simd.i32x8.splat(0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    for k in 0..17 {
+        let ho = 3496 + k * 64
+        let wo = 24288 + k * 64
+        s0 = s0 + std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, ho)), std.simd.i16x16.load_slice(net.w16, wo))
+        s1 = s1 + std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, ho + 16)), std.simd.i16x16.load_slice(net.w16, wo + 16))
+        s2 = s2 + std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, ho + 32)), std.simd.i16x16.load_slice(net.w16, wo + 32))
+        s3 = s3 + std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(net.history, ho + 48)), std.simd.i16x16.load_slice(net.w16, wo + 48))
+    }
+    let acc = net.q_bias[512] + std.simd.i32x8.reduce_add((s0 + s1) + (s2 + s3))
+    requant_soa(acc, net.q_mul[512], net.q_nudge[512], net.q_shift[512], net.q_zero[9])
+}
+
+@overflow(wrap)
 priv fn infer(mut net: Network) -> f32 {
     let a: [i8; 64] = [0; 64]
     let b: [i8; 64] = [0; 64]
-    let out: [i8; 1] = [0]
-    slide(mut net.history[..200], net.features)
-    dense(net.history[..200], net.weights[..6400], net.params[..131], mut a[..32])
-    depth(mut net.history[200..360], a[..32], net.weights[6400..6560], net.params[131..262], mut b[..32])
-    dense(b[..32], net.weights[6560..8608], net.params[262..521], mut a)
-    depth(mut net.history[360..1064], a, net.weights[8608..9312], net.params[521..780], mut b)
-    dense(b, net.weights[9312..13408], net.params[780..1039], mut a)
-    depth(mut net.history[1064..2024], a, net.weights[13408..14368], net.params[1039..1298], mut b)
-    dense(b, net.weights[14368..18464], net.params[1298..1557], mut a)
-    depth(mut net.history[2024..3496], a, net.weights[18464..19936], net.params[1557..1816], mut b)
-    dense(b, net.weights[19936..24032], net.params[1816..2075], mut a)
-    slide(mut net.history[3496..], a)
-    dense(net.history[3496..], net.weights[24032..], net.params[2075..], mut out)
-    net.logistic[(out[0].to_i32() + 128).to_u64()]
+    slide_200_120(mut net.history, net.features)
+    dense200_32(net, mut a)
+    depth32(mut net, a, mut b)
+    dense32_64(b, net, 6816, 64, net.q_zero[2], mut a)
+    depth64(mut net, 360, 8864, 11, 128, net.q_zero[3], a, mut b)
+    dense64_64(b, net, 9568, 192, net.q_zero[4], mut a)
+    depth64(mut net, 1064, 13664, 15, 256, net.q_zero[5], a, mut b)
+    dense64_64(b, net, 14624, 320, net.q_zero[6], mut a)
+    depth64(mut net, 2024, 18720, 23, 384, net.q_zero[7], a, mut b)
+    dense64_64(b, net, 20192, 448, net.q_zero[8], mut a)
+    slide_64(mut net.history, 3496, 16, a)
+    let out = dense1088_1(net)
+    net.logistic[(out.to_i32() + 128).to_u64()]
 }
 
 test "quantization rounds signed halfway values and saturates" {
@@ -135,10 +296,10 @@ test "optimized scaling matches two-stage signed rounding on all channels" {
             let q = net.params[offset..offset + 3 + width * 4]
             for c in 0..width {
                 let j = 3 + 4 * c
-                let scale = 1i64 << q[j+3].to_i64()
+                let scale = 1i64 << q[j + 3].to_i64()
                 for k in 0..513 {
                     let acc = ((k.to_i64() - 256) * scale + (k % 11).to_i64() - 5).to_i32()
-                    let product = acc.to_i64() * q[j+1].to_i64()
+                    let product = acc.to_i64() * q[j + 1].to_i64()
                     let high = (product + (if product < 0 { -1073741823 } else { 1073741824 })) / 2147483648
                     let magnitude = (high.abs() + scale / 2) / scale
                     let value = if high < 0 { -magnitude } else { magnitude }
