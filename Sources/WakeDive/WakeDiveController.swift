@@ -79,6 +79,8 @@ public final class WakeDiveController: ObservableObject {
     @Published public private(set) var lastTriggerDate: Date? = nil
     @Published public private(set) var recentWakes: [RecentWakeEvent] = []
     @Published public private(set) var flaggedWakeIDs: Set<String> = []
+    @Published public private(set) var quickFalseWake: RecentWakeEvent? = nil
+    @Published public private(set) var latestWakeWasFlagged: Bool = false
     @Published public private(set) var savedFalsePositiveCount: Int = 0
 
     // Atomic-ish visibility gate: when popover is closed, zero main-thread meter updates are sent.
@@ -138,24 +140,58 @@ public final class WakeDiveController: ObservableObject {
     private let enrollmentLock = NSLock()
     private var _enrollmentHandler: ((UnsafeBufferPointer<Int16>, Float) -> Void)?
     private static let maxRecentWakes = 5
+    public static let quickFalseWakeWindowSeconds: TimeInterval = 45
     private static let recentWakeBannerWindowSeconds: TimeInterval = 15 * 60
+    private var pendingRecentWakeExpiryWork: DispatchWorkItem?
 
     public var latestUnflaggedWake: RecentWakeEvent? {
         guard let first = recentWakes.first,
-              !flaggedWakeIDs.contains(first.id),
-              Date().timeIntervalSince(first.timestamp) <= Self.recentWakeBannerWindowSeconds else {
+              !flaggedWakeIDs.contains(first.id) else {
             return nil
         }
-        return first
+        let age = Date().timeIntervalSince(first.timestamp)
+        return age >= -5 && age <= Self.recentWakeBannerWindowSeconds ? first : nil
     }
 
-    public var latestWakeWasFlagged: Bool {
-        guard let first = recentWakes.first,
-              flaggedWakeIDs.contains(first.id),
-              Date().timeIntervalSince(first.timestamp) <= Self.recentWakeBannerWindowSeconds else {
-            return false
+    /// Refreshes the 45-second quick-flag button and 15-minute flagged confirmation state.
+    /// Schedules at most one one-shot work item while the popover is visible (zero idle timers).
+    public func refreshRecentWakeState(now: Date = Date()) {
+        pendingRecentWakeExpiryWork?.cancel()
+        pendingRecentWakeExpiryWork = nil
+
+        var nextQuick: RecentWakeEvent? = nil
+        var nextFlagged = false
+        var nextExpiryDelay: TimeInterval? = nil
+
+        if let first = recentWakes.first {
+            let age = now.timeIntervalSince(first.timestamp)
+            if age >= -5 {
+                if flaggedWakeIDs.contains(first.id) {
+                    if age < Self.recentWakeBannerWindowSeconds {
+                        nextFlagged = true
+                        nextExpiryDelay = min(Self.recentWakeBannerWindowSeconds, Self.recentWakeBannerWindowSeconds - age)
+                    }
+                } else if age < Self.quickFalseWakeWindowSeconds {
+                    nextQuick = first
+                    nextExpiryDelay = min(Self.quickFalseWakeWindowSeconds, Self.quickFalseWakeWindowSeconds - age)
+                }
+            }
         }
-        return true
+
+        if quickFalseWake?.id != nextQuick?.id {
+            quickFalseWake = nextQuick
+        }
+        if latestWakeWasFlagged != nextFlagged {
+            latestWakeWasFlagged = nextFlagged
+        }
+
+        if isMeterVisible, let delay = nextExpiryDelay {
+            let work = DispatchWorkItem { [weak self] in
+                self?.refreshRecentWakeState()
+            }
+            pendingRecentWakeExpiryWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.05, execute: work)
+        }
     }
 
     public var isStage2Active: Bool {
@@ -262,6 +298,8 @@ public final class WakeDiveController: ObservableObject {
     public func stop() {
         pendingResumeWork?.cancel()
         pendingRouteWork?.cancel()
+        pendingRecentWakeExpiryWork?.cancel()
+        pendingRecentWakeExpiryWork = nil
         capture.stop()
         capture.processingQueue.sync {
             FalsePositiveStore.zeroSamples(&self.historyBuf)
@@ -270,6 +308,8 @@ public final class WakeDiveController: ObservableObject {
             self.historyCount = 0
         }
         recentWakes = []
+        quickFalseWake = nil
+        latestWakeWasFlagged = false
         capture.removeHardwareListeners()
         monitor.stop()
         displayMonitor.stop()
@@ -398,6 +438,7 @@ public final class WakeDiveController: ObservableObject {
         if let event {
             flaggedWakeIDs.insert(event.id)
         }
+        refreshRecentWakeState()
         refreshFalsePositiveCount()
         // Keep free-text notes out of the general log file; only log structured metadata.
         let scorePart = report.stage1Score.map { String(format: "score=%.3f", $0) } ?? "manual"
@@ -410,6 +451,7 @@ public final class WakeDiveController: ObservableObject {
     public func deleteFalsePositive(id: String) throws {
         try falsePositiveStore.delete(id: id)
         flaggedWakeIDs.remove(id)
+        refreshRecentWakeState()
         refreshFalsePositiveCount()
     }
 
@@ -1186,6 +1228,7 @@ public final class WakeDiveController: ObservableObject {
             if recentWakes.count > Self.maxRecentWakes {
                 recentWakes.removeLast(recentWakes.count - Self.maxRecentWakes)
             }
+            refreshRecentWakeState()
         }
         WakeDiveLog.write("Triggering Skydive (\(reason))")
 

@@ -161,15 +161,25 @@ struct SettingsView: View {
 
     private var quickActions: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 8) {
                 Button {
                     controller.triggerManually()
                 } label: {
                     Label("Wake Skydive (Voice)", systemImage: "waveform")
                 }
                 .controlSize(.small)
-                Spacer()
-                if !controller.lastOutcome.isEmpty {
+                Spacer(minLength: 4)
+                if let wake = controller.quickFalseWake {
+                    Button {
+                        controller.openFalsePositivePanel(preselectEventID: wake.id)
+                    } label: {
+                        Label("False Wake", systemImage: "flag.fill")
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .help("Flag the wake at \(Self.recentWakeTimeFormatter.string(from: wake.timestamp)) as a false positive (shown for 45s)")
+                } else if !controller.lastOutcome.isEmpty {
                     Text(controller.lastOutcome)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -177,24 +187,12 @@ struct SettingsView: View {
                         .truncationMode(.tail)
                 }
             }
-            if let wake = controller.latestUnflaggedWake {
-                HStack(spacing: 6) {
-                    Image(systemName: "flag")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text("Woke at \(Self.recentWakeTimeFormatter.string(from: wake.timestamp))")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("False wake?") {
-                        controller.openFalsePositivePanel(preselectEventID: wake.id)
-                    }
-                    .buttonStyle(.link)
+            if controller.quickFalseWake != nil, !controller.lastOutcome.isEmpty {
+                Text(controller.lastOutcome)
                     .font(.caption2)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             } else if controller.latestWakeWasFlagged {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")

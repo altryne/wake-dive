@@ -143,6 +143,7 @@ final class WakeDiveAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     private func cleanupPopoverObservers() {
         controller.isMeterVisible = false
+        controller.refreshRecentWakeState()
         permissionPollTimer?.invalidate()
         permissionPollTimer = nil
         if let m = clickOutsideMonitor {
@@ -153,6 +154,7 @@ final class WakeDiveAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     func popoverWillShow(_ notification: Notification) {
         controller.isMeterVisible = true
+        controller.refreshRecentWakeState()
         controller.refreshPermissions(reconcileIfMicChanged: true)
         controller.refreshVoiceMatchState()
         controller.refreshFalsePositiveCount()
