@@ -60,6 +60,9 @@ final class WakeDiveAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            FalsePositiveWindowController.shared.close()
+        }
         controller.stop()
     }
 
@@ -96,6 +99,17 @@ final class WakeDiveAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             )
             wakeItem.target = self
             menu.addItem(wakeItem)
+
+            let fpTitle = controller.latestUnflaggedWake != nil
+                ? "Flag Last Wake as False Positive…"
+                : "Log False Positive…"
+            let fpItem = NSMenuItem(
+                title: fpTitle,
+                action: #selector(openFalsePositives),
+                keyEquivalent: ""
+            )
+            fpItem.target = self
+            menu.addItem(fpItem)
 
             menu.addItem(.separator())
             let quitItem = NSMenuItem(title: "Quit Wake Dive", action: #selector(quit), keyEquivalent: "q")
@@ -141,6 +155,7 @@ final class WakeDiveAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         controller.isMeterVisible = true
         controller.refreshPermissions(reconcileIfMicChanged: true)
         controller.refreshVoiceMatchState()
+        controller.refreshFalsePositiveCount()
         controller.refreshDevices()
         startPermissionPollIfNeeded()
     }
@@ -173,6 +188,13 @@ final class WakeDiveAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     @objc private func triggerNow() {
         controller.triggerManually()
+    }
+
+    @objc private func openFalsePositives() {
+        let id = controller.latestUnflaggedWake?.id
+        Task { @MainActor [weak self] in
+            self?.controller.openFalsePositivePanel(preselectEventID: id)
+        }
     }
 
     @objc private func quit() {

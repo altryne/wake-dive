@@ -99,6 +99,7 @@ The [shared engine](shared/) handles wake detection, speaker features, similarit
 - **Wakes the CPU less often.** Audio arrives in `~85 ms` bursts (`4096` frames at 48 kHz, scaled to `1024` at 16 kHz for USB webcams). The microphone callback stays lock-free.
 - **Can skip silence.** An optional gate keeps a `0.85 s` pre-roll so your first syllable survives. It's off by default because listening is already so cheap.
 - **Has almost no UI.** No Dock icon, no idle timers. The level meter only updates while the popover is open.
+- **Local false-positive logging.** After an automatic wake, open the popover and click **False wake?** (or right-click the menu bar icon and pick **Flag Last Wake as False Positive…**) to replay the `~2.5 s` in-memory clip, tag what triggered it, add a note, and optionally save the WAV + metadata to `~/Library/Application Support/WakeDive/FalsePositives/` (`0600`). Nothing is written to disk unless you save it, and nothing is uploaded.
 
 </details>
 

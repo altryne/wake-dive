@@ -77,6 +77,9 @@ public final class WakeDiveController: ObservableObject {
     @Published public private(set) var modelDefaultCutoff: Float = 0.85
     @Published public private(set) var lastOutcome: String = ""
     @Published public private(set) var lastTriggerDate: Date? = nil
+    @Published public private(set) var recentWakes: [RecentWakeEvent] = []
+    @Published public private(set) var flaggedWakeIDs: Set<String> = []
+    @Published public private(set) var savedFalsePositiveCount: Int = 0
 
     // Atomic-ish visibility gate: when popover is closed, zero main-thread meter updates are sent.
     private let meterLock = NSLock()
@@ -97,6 +100,7 @@ public final class WakeDiveController: ObservableObject {
     private let gate = EnergyGate()
     private let speechVerifier = SpeechVerifier()
     public let speakerVerifier = SpeakerVerifier()
+    public let falsePositiveStore = FalsePositiveStore()
     private var engine: MicroWakeWordEngine?
     private var loadedModelPath: String?
     private var targetWakePhrase: String = "Hey Skydive"
@@ -130,8 +134,29 @@ public final class WakeDiveController: ObservableObject {
     private var _peerLastPeakDb: Float = -90
     private var _stage2Ready = false
     private var _voiceMatchActive = false
+    private var _playbackMuted = false
     private let enrollmentLock = NSLock()
     private var _enrollmentHandler: ((UnsafeBufferPointer<Int16>, Float) -> Void)?
+    private static let maxRecentWakes = 5
+    private static let recentWakeBannerWindowSeconds: TimeInterval = 15 * 60
+
+    public var latestUnflaggedWake: RecentWakeEvent? {
+        guard let first = recentWakes.first,
+              !flaggedWakeIDs.contains(first.id),
+              Date().timeIntervalSince(first.timestamp) <= Self.recentWakeBannerWindowSeconds else {
+            return nil
+        }
+        return first
+    }
+
+    public var latestWakeWasFlagged: Bool {
+        guard let first = recentWakes.first,
+              flaggedWakeIDs.contains(first.id),
+              Date().timeIntervalSince(first.timestamp) <= Self.recentWakeBannerWindowSeconds else {
+            return false
+        }
+        return true
+    }
 
     public var isStage2Active: Bool {
         settings.config.verifyWithOnDeviceSpeech && hasSpeechPermission && supportsOnDeviceSpeech && stage2UnavailableReason == nil
@@ -171,6 +196,7 @@ public final class WakeDiveController: ObservableObject {
     public func start() {
         refreshPermissions()
         refreshVoiceMatchState()
+        refreshFalsePositiveCount()
         refreshDevices()
         loadEngineIfNeeded()
 
@@ -237,6 +263,13 @@ public final class WakeDiveController: ObservableObject {
         pendingResumeWork?.cancel()
         pendingRouteWork?.cancel()
         capture.stop()
+        capture.processingQueue.sync {
+            FalsePositiveStore.zeroSamples(&self.historyBuf)
+            FalsePositiveStore.zeroSamples(&self.preRollBuf)
+            self.historyWriteIdx = 0
+            self.historyCount = 0
+        }
+        recentWakes = []
         capture.removeHardwareListeners()
         monitor.stop()
         displayMonitor.stop()
@@ -327,6 +360,78 @@ public final class WakeDiveController: ObservableObject {
         speakerVerifier.clearVoiceprint()
         refreshVoiceMatchState()
         WakeDiveLog.write("Cleared enrolled Voice Match voiceprint")
+    }
+
+    public func refreshFalsePositiveCount() {
+        let count = falsePositiveStore.count()
+        if count != savedFalsePositiveCount {
+            savedFalsePositiveCount = count
+        }
+    }
+
+    public func loadFalsePositives() -> [FalsePositiveReport] {
+        let reports = falsePositiveStore.loadReports()
+        if reports.count != savedFalsePositiveCount {
+            savedFalsePositiveCount = reports.count
+        }
+        return reports
+    }
+
+    public func saveFalsePositive(
+        event: RecentWakeEvent?,
+        category: FalsePositiveCategory?,
+        note: String,
+        saveAudio: Bool
+    ) throws -> FalsePositiveReport {
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev"
+        let backend = engine?.backendName ?? "unknown"
+        let modelName = engine?.modelURL.lastPathComponent ?? targetWakePhrase
+        let report = try falsePositiveStore.save(
+            event: event,
+            category: category,
+            note: note,
+            saveAudio: saveAudio,
+            appVersion: appVersion,
+            backend: backend,
+            modelName: modelName
+        )
+        if let event {
+            flaggedWakeIDs.insert(event.id)
+        }
+        refreshFalsePositiveCount()
+        // Keep free-text notes out of the general log file; only log structured metadata.
+        let scorePart = report.stage1Score.map { String(format: "score=%.3f", $0) } ?? "manual"
+        let voicePart = report.voiceMatchScore.map { String(format: " voice=%.3f", $0) } ?? ""
+        let catPart = report.category.map { " category=\($0.rawValue)" } ?? ""
+        WakeDiveLog.write("False positive saved: id=\(report.id) \(scorePart)\(voicePart)\(catPart) audio=\(report.audioFile != nil ? "yes" : "no")")
+        return report
+    }
+
+    public func deleteFalsePositive(id: String) throws {
+        try falsePositiveStore.delete(id: id)
+        flaggedWakeIDs.remove(id)
+        refreshFalsePositiveCount()
+    }
+
+    @MainActor
+    public func openFalsePositivePanel(preselectEventID: String? = nil) {
+        FalsePositiveWindowController.shared.show(controller: self, preselectEventID: preselectEventID)
+    }
+
+    public func setClipPlaybackMuted(_ muted: Bool) {
+        peerFlagLock.lock()
+        _playbackMuted = muted
+        peerFlagLock.unlock()
+        if !muted {
+            capture.processingQueue.async { [weak self] in
+                guard let self else { return }
+                self.engine?.reset()
+                self.gate.reset()
+                FalsePositiveStore.zeroSamples(&self.historyBuf)
+                self.historyWriteIdx = 0
+                self.historyCount = 0
+            }
+        }
     }
 
     public func requestMicrophonePermission() {
@@ -668,7 +773,9 @@ public final class WakeDiveController: ObservableObject {
         peerFlagLock.lock()
         let stage2Ready = cfg.verifyWithOnDeviceSpeech && _stage2Ready
         let voiceMatchActive = cfg.requireVoiceMatch && _voiceMatchActive
+        let playbackMuted = _playbackMuted
         peerFlagLock.unlock()
+        if playbackMuted { return }
 
         let effectiveCutoff: Float? = cfg.cutoffOverride ?? (stage2Ready ? min(engine.defaultCutoff, 0.90) : nil)
 
@@ -716,10 +823,10 @@ public final class WakeDiveController: ObservableObject {
             }
         }
 
-        let keepHistory = cfg.verifyWithOnDeviceSpeech || cfg.energyGateEnabled || voiceMatchActive
-        if keepHistory {
-            appendHistoryOnWorkerQueue(samples)
-        }
+        // Always keep the pre-allocated 2.5 s rolling buffer in RAM so the user can
+        // play back and optionally save a false-positive clip even when Stage 2 is off.
+        _ = voiceMatchActive
+        appendHistoryOnWorkerQueue(samples)
 
         var maxProb = preRollMaxMean
         var triggered = preRollTriggered
@@ -745,10 +852,11 @@ public final class WakeDiveController: ObservableObject {
         if triggered {
             engine.reset(keepFrontendWarm: true)
             let shouldVerify = cfg.verifyWithOnDeviceSpeech
-            let chunkDb = keepHistory ? PeerElection.peakRmsDb(snapshotHistoryOnWorkerQueue(maxSamples: 19_200)) : Self.computeRmsDb(samples)
+            let cutoffUsed = effectiveCutoff ?? engine.defaultCutoff
+            let chunkDb = PeerElection.peakRmsDb(snapshotHistoryOnWorkerQueue(maxSamples: 19_200))
             DispatchQueue.main.async { [weak self] in
                 guard let self, Date() >= self.cooldownUntil, !self.isTriggerInFlight, !self.isVerifyingInFlight else { return }
-                self.handleStage1Detection(probability: maxProb, shouldVerify: shouldVerify, peakRmsDb: chunkDb)
+                self.handleStage1Detection(probability: maxProb, cutoffUsed: cutoffUsed, shouldVerify: shouldVerify, peakRmsDb: chunkDb)
             }
         }
     }
@@ -800,7 +908,7 @@ public final class WakeDiveController: ObservableObject {
         return Float(20.0 * log10(max(sqrt(sumSq / Double(samples.count)), 1e-6)))
     }
 
-    private func handleStage1Detection(probability: Float, shouldVerify: Bool, peakRmsDb: Float) {
+    private func handleStage1Detection(probability: Float, cutoffUsed: Float, shouldVerify: Bool, peakRmsDb: Float) {
         if settings.config.pauseWhenDisplayOff && !displayMonitor.refresh(forceEmit: false).isDisplayAvailable {
             reconcile()
             return
@@ -833,6 +941,9 @@ public final class WakeDiveController: ObservableObject {
         }
 
         let scoreStr = String(format: "%.3f", probability)
+        let detectedAt = Date()
+        let frontApp = NSWorkspace.shared.frontmostApplication.flatMap { $0.localizedName ?? $0.bundleIdentifier }
+        let deviceName = activeInputDeviceName
         let runSpeech = shouldVerify && SpeechVerifier.isAuthorized && SpeechVerifier.supportsOnDevice && stage2UnavailableReason == nil
         let runVoice = settings.config.requireVoiceMatch
 
@@ -842,7 +953,6 @@ public final class WakeDiveController: ObservableObject {
             let speech = speechVerifier
             let speaker = speakerVerifier
             let voiceThreshold = settings.config.voiceMatchThreshold
-            let deviceName = activeInputDeviceName
             let cap = capture
             let checksDesc = [runSpeech ? "speech" : nil, runVoice ? "voice" : nil].compactMap { $0 }.joined(separator: "+")
             WakeDiveLog.write("Stage 1 hit (score=\(scoreStr), peak=\(String(format: "%.1f", peakRmsDb)) dBFS); capturing tail for \(checksDesc)")
@@ -850,11 +960,12 @@ public final class WakeDiveController: ObservableObject {
             // Collect 120 ms of trailing audio so the end of "skydive" is inside the buffer.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
                 guard let self else { return }
-                var snapshot: [Int16] = []
+                var fullSnapshot: [Int16] = []
                 cap.processingQueue.sync {
-                    snapshot = self.snapshotHistoryOnWorkerQueue(maxSamples: 25_600)
+                    fullSnapshot = self.snapshotHistoryOnWorkerQueue(maxSamples: Self.historyCapacity)
                 }
-                let captured = snapshot
+                let clipPCM = fullSnapshot
+                let captured = clipPCM.count > 25_600 ? Array(clipPCM.suffix(25_600)) : clipPCM
                 Task { [weak self] in
                     async let speechFuture: (SpeechVerificationResult, Int)? = {
                         guard runSpeech else { return nil }
@@ -892,11 +1003,18 @@ public final class WakeDiveController: ObservableObject {
                         }
 
                         var reasonParts: [String] = ["wake word \(scoreStr)"]
+                        var speechTranscript: String? = nil
+                        var speechStatus = self.stage2UnavailableReason.map { "unavailable (\($0))" } ?? "skipped"
+                        var voiceScore: Float? = nil
+                        var voiceThrUsed: Float? = nil
+                        var finalCutoff = cutoffUsed
 
                         if let (result, ms) = speechOut {
                             switch result {
                             case .accepted(let transcript):
                                 WakeDiveLog.write("Stage 2 speech ACCEPTED in \(ms) ms (score=\(scoreStr), transcript=\"\(transcript)\")")
+                                speechTranscript = transcript
+                                speechStatus = "accepted"
                                 reasonParts.append("verified \"\(transcript)\"")
                             case .rejected(let transcript):
                                 WakeDiveLog.write("Stage 2 speech REJECTED in \(ms) ms (score=\(scoreStr), transcript=\"\(transcript)\")")
@@ -910,6 +1028,8 @@ public final class WakeDiveController: ObservableObject {
                                 self.stage2UnavailableReason = reason
                                 self.syncHotVerificationFlags()
                                 let fallbackCutoff = self.settings.config.cutoffOverride ?? self.modelDefaultCutoff
+                                finalCutoff = fallbackCutoff
+                                speechStatus = "unavailable (\(reason))"
                                 if probability < fallbackCutoff {
                                     WakeDiveLog.write("Stage 2 speech unavailable (\(reason)); score=\(scoreStr) below standalone cutoff \(String(format: "%.2f", fallbackCutoff)), ignoring")
                                     reject("Ignored (below \(String(format: "%.2f", fallbackCutoff)))")
@@ -924,6 +1044,8 @@ public final class WakeDiveController: ObservableObject {
                             switch vResult {
                             case .accepted(let sim, let thr, let ms):
                                 WakeDiveLog.write(String(format: "Voice Match ACCEPTED in %d ms (sim=%.3f >= %.2f)", ms, sim, thr))
+                                voiceScore = sim
+                                voiceThrUsed = thr
                                 reasonParts.append(String(format: "voice %.2f", sim))
                             case .rejected(let sim, let thr, let ms):
                                 WakeDiveLog.write(String(format: "Voice Match REJECTED in %d ms (sim=%.3f < %.2f)", ms, sim, thr))
@@ -943,22 +1065,50 @@ public final class WakeDiveController: ObservableObject {
                             }
                         }
 
-                        self.coordinateAndTrigger(reason: reasonParts.joined(separator: " "), peakRmsDb: peakRmsDb)
+                        let wakeEvent = RecentWakeEvent(
+                            timestamp: detectedAt,
+                            stage1Score: probability,
+                            stage1Cutoff: finalCutoff,
+                            peakRmsDb: peakRmsDb,
+                            voiceMatchScore: voiceScore,
+                            voiceMatchThreshold: voiceThrUsed,
+                            speechTranscript: speechTranscript,
+                            speechStatus: speechStatus,
+                            deviceName: deviceName,
+                            frontmostApp: frontApp,
+                            pcm16: clipPCM
+                        )
+                        self.coordinateAndTrigger(reason: reasonParts.joined(separator: " "), peakRmsDb: peakRmsDb, event: wakeEvent)
                     }
                 }
             }
         } else {
             isVerifyingInFlight = true
+            var clipPCM: [Int16] = []
+            capture.processingQueue.sync {
+                clipPCM = self.snapshotHistoryOnWorkerQueue(maxSamples: Self.historyCapacity)
+            }
+            let speechStatus = stage2UnavailableReason.map { "unavailable (\($0))" } ?? "skipped"
+            let wakeEvent = RecentWakeEvent(
+                timestamp: detectedAt,
+                stage1Score: probability,
+                stage1Cutoff: cutoffUsed,
+                peakRmsDb: peakRmsDb,
+                speechStatus: speechStatus,
+                deviceName: deviceName,
+                frontmostApp: frontApp,
+                pcm16: clipPCM
+            )
             WakeDiveLog.write("Stage 1 hit (score=\(scoreStr), peak=\(String(format: "%.1f", peakRmsDb)) dBFS; stage 2 skipped)")
-            coordinateAndTrigger(reason: "wake word (\(scoreStr))", peakRmsDb: peakRmsDb)
+            coordinateAndTrigger(reason: "wake word (\(scoreStr))", peakRmsDb: peakRmsDb, event: wakeEvent)
         }
     }
 
-    private func coordinateAndTrigger(reason: String, peakRmsDb: Float) {
+    private func coordinateAndTrigger(reason: String, peakRmsDb: Float, event: RecentWakeEvent?) {
         let cfg = settings.config
         guard cfg.coordinateAcrossMacs && peerCoordinator.paired else {
             isVerifyingInFlight = false
-            fireTrigger(reason: reason)
+            fireTrigger(reason: reason, event: event)
             return
         }
 
@@ -1014,7 +1164,7 @@ public final class WakeDiveController: ObservableObject {
                 case .proceed(let why):
                     WakeDiveLog.write("Peer check PROCEED: \(why)")
                     self.peerCoordinator.broadcastClaim(idleSeconds: myIdle, peakRmsDb: peakRmsDb)
-                    self.fireTrigger(reason: reason)
+                    self.fireTrigger(reason: reason, event: event)
                 case .suppress(let why), .waitForPeer(_, let why):
                     WakeDiveLog.write("Peer check SUPPRESSED: \(why)")
                     self.peerCoordinator.broadcastCancel()
@@ -1025,15 +1175,22 @@ public final class WakeDiveController: ObservableObject {
         }
     }
 
-    private func fireTrigger(reason: String) {
+    private func fireTrigger(reason: String, event: RecentWakeEvent? = nil) {
         guard !isTriggerInFlight else { return }
         isTriggerInFlight = true
         cooldownUntil = Date().addingTimeInterval(settings.config.cooldownSeconds)
         state = .triggering
         lastTriggerDate = Date()
+        if let event {
+            recentWakes.insert(event, at: 0)
+            if recentWakes.count > Self.maxRecentWakes {
+                recentWakes.removeLast(recentWakes.count - Self.maxRecentWakes)
+            }
+        }
         WakeDiveLog.write("Triggering Skydive (\(reason))")
 
         let cfg = settings.config
+        let eventID = event?.id
         Task { [weak self] in
             guard let self else { return }
             let cap = self.capture
@@ -1045,6 +1202,9 @@ public final class WakeDiveController: ObservableObject {
             await MainActor.run {
                 self.isTriggerInFlight = false
                 self.lastOutcome = outcome.summary
+                if let eventID, let idx = self.recentWakes.firstIndex(where: { $0.id == eventID }) {
+                    self.recentWakes[idx] = self.recentWakes[idx].withOutcome(outcome.summary)
+                }
                 self.refreshPermissions()
                 WakeDiveLog.write("Trigger outcome: \(outcome.summary)")
 

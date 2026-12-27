@@ -152,21 +152,64 @@ struct SettingsView: View {
         }
     }
 
+    private static let recentWakeTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.timeStyle = .short
+        f.dateStyle = .none
+        return f
+    }()
+
     private var quickActions: some View {
-        HStack {
-            Button {
-                controller.triggerManually()
-            } label: {
-                Label("Wake Skydive (Voice)", systemImage: "waveform")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Button {
+                    controller.triggerManually()
+                } label: {
+                    Label("Wake Skydive (Voice)", systemImage: "waveform")
+                }
+                .controlSize(.small)
+                Spacer()
+                if !controller.lastOutcome.isEmpty {
+                    Text(controller.lastOutcome)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
-            .controlSize(.small)
-            Spacer()
-            if !controller.lastOutcome.isEmpty {
-                Text(controller.lastOutcome)
+            if let wake = controller.latestUnflaggedWake {
+                HStack(spacing: 6) {
+                    Image(systemName: "flag")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text("Woke at \(Self.recentWakeTimeFormatter.string(from: wake.timestamp))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("False wake?") {
+                        controller.openFalsePositivePanel(preselectEventID: wake.id)
+                    }
+                    .buttonStyle(.link)
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            } else if controller.latestWakeWasFlagged {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                    Text("Last wake logged as false positive")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("View…") {
+                        controller.openFalsePositivePanel()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                }
             }
         }
     }
@@ -370,9 +413,12 @@ struct SettingsView: View {
                     Button("Default") { settings.config.customModelJSONPath = nil }
                 }
             }
-            HStack {
+            HStack(spacing: 6) {
                 Text("Diagnostics")
                 Spacer()
+                Button(controller.savedFalsePositiveCount > 0 ? "False Positives (\(controller.savedFalsePositiveCount))…" : "False Positives…") {
+                    controller.openFalsePositivePanel()
+                }
                 Button("Open Log…") { controller.openLogFile() }
             }
         }

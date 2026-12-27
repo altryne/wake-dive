@@ -51,6 +51,7 @@ func usage() {
       wakedive-cli voice-embed [--speaker-model <path>] [--no-trim] <wav>
       wakedive-cli voice-compare [--speaker-model <path>] [--threshold <float>] <enroll.wav> ... -- <test.wav> ...
       wakedive-cli fbank-dump <wav> <out.f32>
+      wakedive-cli false-positives [--json] [--dir <path>]
     """
     FileHandle.standardError.write(Data(text.utf8))
 }
@@ -228,6 +229,21 @@ do {
         let data = fb.data.withUnsafeBufferPointer { Data(buffer: $0) }
         try data.write(to: URL(fileURLWithPath: files[1]))
         print("frames=\(fb.frames) bins=\(KaldiFbank.numBins) bytes=\(data.count)")
+
+    case "false-positives":
+        let asJSON = hasFlag("--json")
+        let dirURL = flagValue("--dir").map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FalsePositiveStore.defaultDirectory
+        let store = FalsePositiveStore(directory: dirURL)
+        let reports = store.loadReports()
+        if asJSON {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            enc.dateEncodingStrategy = .iso8601
+            let data = try enc.encode(reports)
+            print(String(data: data, encoding: .utf8) ?? "[]")
+        } else {
+            print(FalsePositiveStore.formatSummaryMarkdown(reports))
+        }
 
     case "inspect-skydive":
         print("Accessibility trusted:", SkydiveTrigger.isAccessibilityTrusted(prompt: false))

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import XCTest
 @testable import WakeDiveCore
@@ -487,5 +488,116 @@ final class WakeDiveCoreTests: XCTestCase {
         } else {
             XCTFail("Expected quieter dormant Mac to yield to louder armed dormant peer")
         }
+    }
+
+    func testFalsePositiveStoreLifecyclePermissionsAndWAV() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wakedive-fp-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = FalsePositiveStore(directory: dir)
+        XCTAssertEqual(store.count(), 0)
+
+        var pcm = [Int16](repeating: 0, count: 1_600)
+        for i in 0..<pcm.count { pcm[i] = Int16(sin(Double(i) * 0.15) * 4_000.0) }
+        let ts = Date(timeIntervalSince1970: 1_798_407_865)
+        let event = RecentWakeEvent(
+            id: "fp001",
+            timestamp: ts,
+            stage1Score: 0.996,
+            stage1Cutoff: 0.96,
+            peakRmsDb: -22.8,
+            voiceMatchScore: 0.353,
+            voiceMatchThreshold: 0.34,
+            speechTranscript: nil,
+            speechStatus: "unavailable (Dictation disabled)",
+            deviceName: "HD Pro Webcam C920",
+            frontmostApp: "T3 Code",
+            outcome: "Skydive switched to voice mode",
+            pcm16: pcm
+        )
+        XCTAssertTrue(event.tuningHint?.contains("Voice Match barely passed") == true)
+
+        let saved = try store.save(
+            event: event,
+            category: .myVoice,
+            note: "said sky drive",
+            saveAudio: true,
+            appVersion: "0.5.1",
+            backend: "blood",
+            modelName: "hey_skydive.tflite"
+        )
+        XCTAssertEqual(saved.id, "fp001")
+        XCTAssertFalse(saved.manual)
+        XCTAssertNotNil(saved.audioFile)
+        XCTAssertEqual(saved.audioDurationSeconds ?? 0, 0.1, accuracy: 0.001)
+
+        // Verify strict directory (0700) and file (0600) permissions + readable WAV.
+        let fm = FileManager.default
+        XCTAssertEqual((try fm.attributesOfItem(atPath: dir.path)[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+        XCTAssertEqual((try fm.attributesOfItem(atPath: store.reportsFileURL.path)[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        let wavURL = try XCTUnwrap(store.audioURL(for: saved))
+        XCTAssertEqual((try fm.attributesOfItem(atPath: wavURL.path)[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        let audioFile = try AVAudioFile(forReading: wavURL)
+        XCTAssertEqual(audioFile.fileFormat.sampleRate, 16_000)
+        XCTAssertEqual(audioFile.fileFormat.channelCount, 1)
+        XCTAssertEqual(audioFile.length, 1_600)
+
+        // Updating the same ID without audio removes the old WAV cleanly.
+        let updated = try store.save(
+            event: event,
+            category: .media,
+            note: "actually video",
+            saveAudio: false,
+            appVersion: "0.5.1",
+            backend: "blood",
+            modelName: "hey_skydive.tflite"
+        )
+        XCTAssertNil(updated.audioFile)
+        XCTAssertFalse(fm.fileExists(atPath: wavURL.path))
+        XCTAssertEqual(store.count(), 1)
+
+        // Manual entry + summary formatting.
+        let manual = try store.save(
+            event: nil,
+            category: .otherPerson,
+            note: "earlier false positive",
+            saveAudio: true,
+            appVersion: "0.5.1",
+            backend: "blood",
+            modelName: "hey_skydive.tflite"
+        )
+        XCTAssertTrue(manual.manual)
+        XCTAssertNil(manual.audioFile)
+        let loaded = store.loadReports()
+        XCTAssertEqual(loaded.count, 2)
+        let md = FalsePositiveStore.formatSummaryMarkdown(loaded)
+        XCTAssertTrue(md.contains("wake 0.996"))
+        XCTAssertTrue(md.contains("voice 0.353"))
+        XCTAssertTrue(md.contains("earlier false positive"))
+        XCTAssertFalse(md.contains(dir.path))
+
+        // Delete removes report and cleans up reports.jsonl when empty.
+        try store.delete(id: "fp001")
+        XCTAssertEqual(store.count(), 1)
+        try store.delete(id: manual.id)
+        XCTAssertEqual(store.count(), 0)
+        XCTAssertFalse(fm.fileExists(atPath: store.reportsFileURL.path))
+
+        // Path traversal is refused in audioURL.
+        let bogus = FalsePositiveReport(
+            id: "x",
+            timestamp: ts,
+            manual: true,
+            appVersion: "0.5.1",
+            backend: "blood",
+            modelName: "m",
+            audioFile: "../escape.wav"
+        )
+        XCTAssertNil(store.audioURL(for: bogus))
+
+        // zeroSamples overwrites in-place.
+        FalsePositiveStore.zeroSamples(&pcm)
+        XCTAssertTrue(pcm.allSatisfy { $0 == 0 })
     }
 }

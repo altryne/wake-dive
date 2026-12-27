@@ -7,9 +7,9 @@ Guide for coding agents working in `altryne/wake-dive` (public repo — never co
 Swift Package Manager project (`swift-tools-version: 5.9`, macOS 14+, Apple Silicon):
 
 - `Vendor/CMicroFrontend/` — C++17 streaming audio frontend (`vDSP` FFT + TFLite Micro filterbank/PCAN) and direct ARM64 NEON `MixedNet` engine (`mixednet_neon.{h,cc}`) that parses `hey_skydive.tflite` without TFLite runtime.
-- `Sources/WakeDiveCore/` — Core library: `AudioCapture`, `CoreAudioMonitor`, `DisplayMonitor`, `EnergyGate`, `MicroWakeWordEngine`, `KaldiFbank`, `SpeechVerifier`, `SpeakerVerifier`, `PeerCoordinator`, `SkydiveTrigger`, `Settings`, `WakeDiveLog`.
-- `Sources/WakeDive/` — Menu bar app (`LSUIElement`): `WakeDiveApp`, `WakeDiveController`, `SettingsView`, `AccessibilityHelperPanel`, `VoiceEnrollmentPanel`.
-- `Sources/wakedive-cli/` — Offline benchmark, diagnostics, and Voice Match CLI (`bench`, `bench-mic`, `score`, `devices`, `trigger-status`, `inspect-skydive`, `probe-peers`, `voice-fetch`, `voice-embed`, `voice-compare`, `fbank-dump`).
+- `Sources/WakeDiveCore/` — Core library: `AudioCapture`, `CoreAudioMonitor`, `DisplayMonitor`, `EnergyGate`, `FalsePositiveStore`, `MicroWakeWordEngine`, `KaldiFbank`, `SpeechVerifier`, `SpeakerVerifier`, `PeerCoordinator`, `PeerPairing`, `SkydiveTrigger`, `Settings`, `WakeDiveLog`.
+- `Sources/WakeDive/` — Menu bar app (`LSUIElement`): `WakeDiveApp`, `WakeDiveController`, `SettingsView`, `AccessibilityHelperPanel`, `FalsePositivePanel`, `VoiceEnrollmentPanel`.
+- `Sources/wakedive-cli/` — Offline benchmark, diagnostics, and Voice Match CLI (`bench`, `bench-mic`, `score`, `devices`, `trigger-status`, `inspect-skydive`, `probe-peers`, `voice-fetch`, `voice-embed`, `voice-compare`, `fbank-dump`, `false-positives`).
 - `Tests/WakeDiveCoreTests/` — `XCTest` suite (ring buffer, energy gate, NEON vs TFLite parity, speech matcher, config migrations, display state, peer election, Skydive AX/cold-launch rules, Kaldi fbank, voiceprint persistence).
 - `Models/` — Bundled `hey_skydive.{json,tflite}` (`60.9 KB` INT8) and `MODEL_CARD.md`. Optional Voice Match Core ML model is hosted separately on the `models-v1` GitHub release (not committed; `.mlpackage`/`.mlmodelc` are gitignored).
 - `scripts/` — `build_app.sh`, `release.sh`, `fetch_deps.sh`, `WakeDive.entitlements`.
